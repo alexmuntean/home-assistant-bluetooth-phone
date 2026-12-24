@@ -41,6 +41,7 @@ class Failure(Exception):
 
 
 def log(text: str) -> None:
+    text = re.sub(r"token=[\w-]+", "token=…", text)
     log_lines.append(f"{time.strftime('%H:%M:%S')}  {text}")
     del log_lines[:-200]
     print(text, flush=True)

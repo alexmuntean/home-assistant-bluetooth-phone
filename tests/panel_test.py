@@ -98,33 +98,44 @@ class Panel(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(body["result"][0]["ok"])
         await runner.cleanup()
 
-    async def test_measure_sends_tone_and_counts_sound(self):
-        got = bytearray()
+    async def test_measure_through_the_real_audio_server(self):
+        from hfp_mcp.audio.sidecar import AudioStreamServer
 
-        async def audio(request):
-            ws = web.WebSocketResponse()
-            await ws.prepare(request)
+        class Call:
+            """Stands in for the Bluetooth link: 8 kHz speech in, playback out."""
 
-            async def receive():
-                async for message in ws:
-                    got.extend(message.data)
-            reader, start, sound = asyncio.create_task(receive()), time.monotonic(), app.tone(0.02)
-            for i in range(800):
-                if ws.closed:
-                    break
-                try:
-                    await ws.send_bytes(sound)
-                except ConnectionError:
-                    break
-                await asyncio.sleep(max(0, start + (i + 1) * 0.02 - time.monotonic()))
-            reader.cancel()
-            return ws
-        runner, port = await serve([web.get("/a", audio)])
-        result = await app.measure(f"ws://127.0.0.1:{port}/a")
-        await runner.cleanup()
-        self.assertTrue(result["ok"])
+            def __init__(self):
+                self.start, self.sent, self.played = time.monotonic(), 0, bytearray()
+
+            def pop_stream_frame(self):
+                if self.sent * 0.02 > time.monotonic() - self.start:
+                    return None
+                self.sent += 1
+                return app.tone(0.02)
+
+            def queue_playback(self, data):
+                self.played.extend(data)
+
+        class Calls:
+            call = Call()
+
+            def get_session(self, session_id):
+                return self.call if session_id == "s1" else None
+
+        port = app.free_port()
+        server = AudioStreamServer(Calls(), "127.0.0.1", port)
+        await asyncio.to_thread(server.start)
+        try:
+            result = await app.measure(server.stream_url("s1", server.issue_token("s1", owner="mcp_client")))
+        finally:
+            await asyncio.to_thread(server.stop)
+        self.assertTrue(result["ok"], result)
         self.assertAlmostEqual(result["seconds"], 13, delta=0.5)
-        self.assertEqual(len(got), len(app.tone(3)))
+        self.assertEqual(bytes(Calls.call.played), app.tone(3))
+
+    def test_log_hides_tokens(self):
+        app.log("GET /audio/x?token=abc-DEF_1 HTTP")
+        self.assertNotIn("abc-DEF_1", app.log_lines[-1])
 
 
 if __name__ == "__main__":

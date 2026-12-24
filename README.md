@@ -40,7 +40,7 @@ Support depends on the adapter and the phone. The panel's checks tell you what w
   because Bluetooth call audio is not available to an isolated container.
 - The panel accepts connections only from Home Assistant, which handles sign-in.
   The phone service listens only on the loopback address, with a random token.
-- The test call keeps no sound. Incoming calls are not answered.
+- The test call says a short message, plays your voice back once and keeps no sound. Incoming calls are not answered.
 - Laws on automated calls and on recording differ by country. You are responsible
   for telling the other person when it is required.
 
@@ -49,6 +49,8 @@ Support depends on the adapter and the phone. The panel's checks tell you what w
 Call control and Bluetooth audio come from
 [hermes-phone-hfp](https://github.com/virusz4274/hermes-phone-hfp) by virusz4274
 and contributors (MIT), installed unmodified at a fixed commit.
+
+The spoken test message was made with [Flite](http://cmuflite.org), Carnegie Mellon University.
 
 ## License
 

@@ -122,6 +122,7 @@ class Panel(unittest.IsolatedAsyncioTestCase):
             def get_session(self, session_id):
                 return self.call if session_id == "s1" else None
 
+        app.WELCOME = app.tone(0.6)
         port = app.free_port()
         server = AudioStreamServer(Calls(), "127.0.0.1", port)
         await asyncio.to_thread(server.start)
@@ -130,8 +131,12 @@ class Panel(unittest.IsolatedAsyncioTestCase):
         finally:
             await asyncio.to_thread(server.stop)
         self.assertTrue(result["ok"], result)
-        self.assertAlmostEqual(result["seconds"], 13, delta=0.5)
-        self.assertEqual(bytes(Calls.call.played), app.tone(3))
+        self.assertAlmostEqual(result["seconds"], 14.5, delta=0.5)
+        played, signal = bytes(Calls.call.played), app.tone(1)
+        self.assertEqual(played[:len(signal)], signal)
+        echo = played[len(signal) + len(app.tone(0.3)):]
+        self.assertAlmostEqual(len(echo) / 2 / app.RATE, 6, delta=0.2)
+        self.assertGreater(app.level(echo), 3000)
 
     def test_log_hides_tokens(self):
         app.log("GET /audio/x?token=abc-DEF_1 HTTP")

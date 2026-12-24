@@ -22,6 +22,9 @@ DATA = Path(os.environ.get("DATA_DIR", "/data"))
 SUPERVISOR = "supervisor"
 RATE = 8000
 FRAME = 320  # 20 ms, 8 kHz s16le mono
+WELCOME = bytes(RATE) + (Path(__file__).parent / "welcome.pcm").read_bytes()  # half a second to lift the phone
+LISTEN_SECONDS = 6
+SPEECH_LEVEL = 150  # loudest 200 ms; an open line without speech stays near 30
 HFP_AG = "0000111f"
 NUMBER = re.compile(r"^\+?[0-9]{3,15}$")
 
@@ -304,7 +307,7 @@ def failure_key(exc: BaseException) -> str:
 
 
 async def test_call(number: str) -> dict:
-    """Rings the number, plays a 3 s tone, measures 10 s of the other side. No audio is kept."""
+    """Rings the number and echoes what the other side says. No audio is kept."""
     phone = load().get("phone")
     if not phone:
         raise Failure("not_paired")
@@ -337,16 +340,30 @@ async def test_call(number: str) -> dict:
 
 
 async def measure(url: str) -> dict:
-    heard, chunks, gaps, last = bytearray(), 0, 0, None
-    sound = tone(3)
+    """Spoken message and tone, then listen, then play the caller's own words back."""
+    heard, gaps, last = bytearray(), 0, None
+    intro = WELCOME + tone(0.4)
+    listen_from = len(intro) / 2 / RATE + 0.2
+    listen_to = listen_from + LISTEN_SECONDS
     async with aiohttp.ClientSession() as http, http.ws_connect(url, headers=auth()) as ws:
-        async def play() -> None:
-            start = time.monotonic()
+        start = time.monotonic()
+
+        async def send(sound: bytes) -> None:
+            begun = time.monotonic()
             for i in range(0, len(sound), FRAME):
                 await ws.send_bytes(sound[i:i + FRAME])
-                await asyncio.sleep(max(0.0, start + (i // FRAME + 1) * 0.02 - time.monotonic()))
+                await asyncio.sleep(max(0.0, begun + (i // FRAME + 1) * 0.02 - time.monotonic()))
+
+        async def play() -> None:
+            await send(intro)
+            await asyncio.sleep(max(0.0, start + listen_to - time.monotonic()))
+            await send(tone(0.3) + spoken())
+
+        def spoken() -> bytes:
+            return bytes(heard[int(listen_from * RATE) * 2:int(listen_to * RATE) * 2])
+
         player = asyncio.create_task(play())
-        end = time.monotonic() + 13
+        end = start + listen_to + LISTEN_SECONDS + 1.3
         while (left := end - time.monotonic()) > 0:
             try:
                 message = await ws.receive(timeout=left)
@@ -358,13 +375,13 @@ async def measure(url: str) -> dict:
                 continue
             now = time.monotonic()
             gaps += last is not None and now - last > 0.1
-            last, chunks = now, chunks + 1
+            last = now
             heard += message.data
         player.cancel()
         await asyncio.gather(player, return_exceptions=True)
-    seconds = len(heard) / 2 / RATE
-    return {"seconds": round(seconds, 1), "chunks": chunks, "gaps": gaps,
-            "level": level(bytes(heard[RATE * 2 * 3:])), "ok": seconds > 8 and level(bytes(heard)) > 20}
+    voice, step = spoken(), RATE // 5 * 2
+    loudest = max((level(voice[i:i + step]) for i in range(0, len(voice), step)), default=0.0)
+    return {"seconds": round(len(heard) / 2 / RATE, 1), "gaps": gaps, "level": loudest, "ok": loudest >= SPEECH_LEVEL}
 
 
 @web.middleware

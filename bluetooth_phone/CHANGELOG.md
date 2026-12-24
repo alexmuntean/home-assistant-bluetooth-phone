@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- The test call says a short message in English, then plays your own voice back and reports speech, not only an open line.
+
 ## 0.1.3
 
 - Add the library that the phone service needs for its audio channel.

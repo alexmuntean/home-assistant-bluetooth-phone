@@ -4,7 +4,7 @@ Makes your Home Assistant device act as a hands-free kit for a mobile phone, so
 software can place calls through the phone and its own SIM. No VoIP provider is
 involved. The panel is available in English and Romanian.
 
-> **Status: early test release.** Version 0.1.0 checks Bluetooth, pairs a phone
+> **Status: early test release.** This version checks Bluetooth, pairs a phone
 > and makes a test call that measures sound in both directions. It has no
 > network API yet, so other programs cannot place calls through it.
 
@@ -29,6 +29,7 @@ Support depends on the adapter and the phone. The panel's checks tell you what w
 
 | Option | Meaning |
 | --- | --- |
+| `device_name` | Name that phones see when they search for the device |
 | `adapter` | Bluetooth adapter, `hci0` by default |
 | `country` | Two-letter country, needed only for numbers without a country prefix |
 | `sim_number` | Number of the paired SIM, so that it does not call itself |

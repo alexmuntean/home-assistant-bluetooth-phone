@@ -1,4 +1,7 @@
 configuration:
+  device_name:
+    name: Numele dispozitivului
+    description: Numele pe care îl văd telefoanele când caută un dispozitiv Bluetooth. Se aplică întregii plăci.
   adapter:
     name: Placa Bluetooth
     description: hci0 este de obicei cea integrată. Un adaptor USB este adesea hci1.

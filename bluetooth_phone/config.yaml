@@ -1,5 +1,5 @@
 name: Bluetooth Phone
-version: 0.1.0
+version: 0.1.1
 slug: bluetooth_phone
 description: Uses a mobile phone and its SIM for calls, over Bluetooth hands-free (HFP).
 url: https://github.com/alexmuntean/home-assistant-bluetooth-phone
@@ -19,8 +19,10 @@ ingress_port: 0
 panel_icon: mdi:cellphone-link
 panel_title: Bluetooth Phone
 options:
+  device_name: Bluetooth Phone
   adapter: hci0
 schema:
+  device_name: match(^[^"\\]{1,60}$)?
   adapter: match(^hci[0-9]$)
   country: match(^[A-Z]{2}$)?
   sim_number: match(^\+[0-9]{6,15}$)?

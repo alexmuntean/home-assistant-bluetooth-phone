@@ -32,6 +32,7 @@ daemon: asyncio.subprocess.Process | None = None
 busy = asyncio.Lock()
 last_test: dict = {}
 daemon_url = ""
+visible_name = ""
 ingress_peers: set[str] = set()
 
 
@@ -146,6 +147,20 @@ async def bluetoothctl(*command: str) -> str:
         proc.kill()
         out, _ = await proc.communicate()
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x01\x02\r]", "", out.decode(errors="replace"))
+
+
+async def device_name() -> str:
+    found = re.search(r"^\s*Alias: (.+)$", await bluetoothctl("show"), re.M)
+    return found.group(1).strip() if found else ""
+
+
+async def apply_device_name() -> None:
+    global visible_name
+    wanted = (options().get("device_name") or "").strip()
+    if wanted and wanted != await device_name():
+        await bluetoothctl("system-alias", f'"{wanted}"')
+    visible_name = await device_name()
+    log(f"visible to phones as: {visible_name or 'unknown'}")
 
 
 async def start_daemon() -> bool:
@@ -354,7 +369,7 @@ async def page(_: web.Request) -> web.Response:
 
 async def status(_: web.Request) -> web.Response:
     state = await daemon_state() or {}
-    return web.json_response({"busy": busy.locked(), "phone": load().get("phone"),
+    return web.json_response({"busy": busy.locked(), "name": visible_name, "phone": load().get("phone"),
                               "connection": state.get("connection", {}).get("state"),
                               "call": state.get("call", {}).get("state"), "test": last_test, "log": log_lines[-60:]})
 
@@ -397,6 +412,7 @@ async def on_start(app: web.Application) -> None:
 async def boot() -> None:
     async with busy:
         log("call audio routing: " + (await route_sco_to_host())[1])
+        await apply_device_name()
         log("phone service started" if await start_daemon() else "phone service did NOT start")
 
 

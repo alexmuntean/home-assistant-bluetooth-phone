@@ -1,4 +1,7 @@
 configuration:
+  device_name:
+    name: Device name
+    description: The name phones see when they search for a Bluetooth device. It applies to the whole adapter.
   adapter:
     name: Bluetooth adapter
     description: hci0 is usually the built-in one. A USB adapter is often hci1.

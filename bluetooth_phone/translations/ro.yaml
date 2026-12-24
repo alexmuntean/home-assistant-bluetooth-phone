@@ -1,0 +1,10 @@
+configuration:
+  adapter:
+    name: Placa Bluetooth
+    description: hci0 este de obicei cea integrată. Un adaptor USB este adesea hci1.
+  country:
+    name: Țara
+    description: Două litere, de exemplu RO sau DE. E necesară doar pentru numere fără prefix de țară.
+  sim_number:
+    name: Numărul SIM-ului împerecheat
+    description: Opțional, cu prefix de țară. Împiedică telefonul să se sune singur.

@@ -1,0 +1,10 @@
+configuration:
+  adapter:
+    name: Bluetooth adapter
+    description: hci0 is usually the built-in one. A USB adapter is often hci1.
+  country:
+    name: Country
+    description: Two letters, such as RO or DE. Needed only to dial numbers without a country prefix.
+  sim_number:
+    name: Number of the paired SIM
+    description: Optional, with country prefix. Prevents the phone from calling itself.

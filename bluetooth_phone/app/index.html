@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bluetooth Phone</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f8;--card:#fff;--ink:#1b2430;--dim:#5d6876;--line:#dde2e8;--ok:#137a4b;--bad:#b3261e;--act:#0b6bcb}
+@media(prefers-color-scheme:dark){:root{--bg:#11161c;--card:#1a212a;--ink:#e8edf2;--dim:#9aa7b5;--line:#2c3642;--ok:#5fd39b;--bad:#ff8a80;--act:#6db3ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:20px 16px 48px}h1{font-size:1.4rem;margin:0 0 4px}h2{font-size:1.05rem;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:16px}
+p{margin:0 0 12px;color:var(--dim)}button{font:inherit;font-weight:600;color:var(--card);background:var(--act);border:0;border-radius:8px;padding:10px 16px;min-height:44px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible{outline:3px solid var(--act);outline-offset:2px}
+input{font:inherit;padding:9px 12px;min-height:44px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);width:13em;max-width:100%}
+form{display:flex;gap:8px;flex-wrap:wrap}form button{align-self:end}ul{list-style:none;margin:12px 0 0;padding:0}li{padding:8px 0;border-top:1px solid var(--line)}
+li b{display:block}li small{color:var(--dim);overflow-wrap:anywhere}.ok{color:var(--ok)}.bad{color:var(--bad)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem;max-height:18rem;overflow:auto;margin:0}output{display:block;margin-top:12px}
+</style>
+<main><h1>Bluetooth Phone</h1><p id="status" role="status"></p>
+<section><h2 data-t="checkTitle"></h2><p data-t="checkHelp"></p><button id="check" data-t="checkButton"></button><ul id="checks"></ul></section>
+<section><h2 data-t="pairTitle"></h2><p data-t="pairHelp"></p><button id="pair" data-t="pairButton"></button><output id="pairOut"></output></section>
+<section><h2 data-t="testTitle"></h2><p data-t="testHelp"></p><form id="test"><label><span data-t="yourNumber"></span><br><input id="number" type="tel" autocomplete="off" required></label><button data-t="testButton"></button></form><output id="testOut"></output></section>
+<section><h2 data-t="log"></h2><pre id="log"></pre></section></main>
+<script>
+const texts={
+en:{checkTitle:'1. Bluetooth check',checkHelp:'Does not call anyone.',checkButton:'Check',pairTitle:'2. Pair the phone',pairHelp:'On the phone, open Bluetooth settings and look for a new device. You have 3 minutes. Accept the code and the access to calls.',pairButton:'Start pairing',testTitle:'3. Test call',testHelp:'Calls the number, plays a 3 second tone, then measures the sound received for 10 seconds. Speak after the tone. No sound is kept.',testButton:'Call',yourNumber:'A number you can answer',log:'Log',wait:'Please wait…',paired:'Paired: ',phone:'Phone',noPhone:'not paired',noService:'phone service not running',noApp:'The app does not respond.',working:'working…',
+adapter:'Bluetooth adapter found',powered:'Adapter is on',sco:'Call audio reaches this device',daemon:'Phone service runs',handsfree:'Registered as hands-free',phoneRow:'Phone connected',
+soundOk:'Sound works',soundBad:'No sound received',result:(r)=>`${r.seconds} s received, level ${r.level}, ${r.gaps} gaps. Did you hear the tone?`,
+connected:'connected',disconnected:'not connected',active:'in a call',idle:'free',busy:'Another action is still running.',failed:'It failed. See the log.',daemon_down:'The phone service does not start. See the log.',pairing_timeout:'No phone was paired in time.',not_paired:'Pair the phone first.',not_connected:'The phone does not connect. Keep it near and turn on Bluetooth.',call_ended:'The call ended before anyone answered.',no_answer:'Nobody answered.',no_audio:'The call has no audio channel. See the log.',bad_number:'Write the number with its country prefix, or set the country in the configuration.'},
+ro:{checkTitle:'1. Verificare Bluetooth',checkHelp:'Nu sună pe nimeni.',checkButton:'Verifică',pairTitle:'2. Împerechere telefon',pairHelp:'Pe telefon, deschide setările Bluetooth și caută un dispozitiv nou. Ai 3 minute. Acceptă codul și accesul la apeluri.',pairButton:'Pornește împerecherea',testTitle:'3. Apel de probă',testHelp:'Sună numărul, redă un ton de 3 secunde, apoi măsoară 10 secunde sunetul primit. Vorbește după ton. Sunetul nu se păstrează.',testButton:'Sună',yourNumber:'Un număr la care poți răspunde',log:'Jurnal',wait:'Așteaptă…',paired:'Împerecheat: ',phone:'Telefon',noPhone:'neîmperecheat',noService:'serviciul de telefon nu rulează',noApp:'Aplicația nu răspunde.',working:'lucrez…',
+adapter:'Placa Bluetooth există',powered:'Placa este pornită',sco:'Sunetul apelului ajunge aici',daemon:'Serviciul de telefon rulează',handsfree:'Înregistrat ca hands-free',phoneRow:'Telefon legat',
+soundOk:'Sunetul merge',soundBad:'Nu s-a primit sunet',result:(r)=>`${r.seconds} s primite, nivel ${r.level}, ${r.gaps} întreruperi. Ai auzit tonul?`,
+connected:'legat',disconnected:'nelegat',active:'în apel',idle:'liber',busy:'O altă acțiune încă rulează.',failed:'Nu a mers. Vezi jurnalul.',daemon_down:'Serviciul de telefon nu pornește. Vezi jurnalul.',pairing_timeout:'Niciun telefon nu s-a împerecheat la timp.',not_paired:'Împerechează întâi telefonul.',not_connected:'Telefonul nu se leagă. Ține-l aproape, cu Bluetooth pornit.',call_ended:'Apelul s-a închis înainte să răspundă cineva.',no_answer:'Nu a răspuns nimeni.',no_audio:'Apelul nu are canal de sunet. Vezi jurnalul.',bad_number:'Scrie numărul cu prefix de țară sau pune țara în configurare.'}};
+const lang=navigator.languages.map(l=>l.slice(0,2)).find(l=>texts[l])||'en',t=texts[lang],$=id=>document.getElementById(id);
+document.documentElement.lang=lang;document.querySelectorAll('[data-t]').forEach(e=>e.textContent=t[e.dataset.t]);
+const post=async(path,body={})=>{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-By':'panel'},body:JSON.stringify(body)});const d=await r.json().catch(()=>({error:'failed'}));if(d.error)throw Error(t[d.error]||t.failed);return d.result};
+async function refresh(){try{const s=await(await fetch('status')).json();$('status').textContent=[`${t.phone}: ${s.phone||t.noPhone}`,t[s.connection]||s.connection||t.noService,t[s.call]||s.call,s.busy&&t.working].filter(Boolean).join(' · ');$('log').textContent=s.log.join('\n')}catch{$('status').textContent=t.noApp}}
+async function act(button,out,job){button.disabled=true;out.className='';out.textContent=t.wait;try{const[ok,text]=await job();out.textContent=text;out.className=ok?'ok':'bad'}catch(e){out.textContent=e.message;out.className='bad'}finally{button.disabled=false;refresh()}}
+$('check').onclick=async()=>{const b=$('check');b.disabled=true;try{$('checks').replaceChildren(...(await post('check')).map(r=>{const li=document.createElement('li'),n=document.createElement('b'),d=document.createElement('small');n.textContent=(r.ok?'✓ ':'✗ ')+(r.check==='phone'?t.phoneRow:t[r.check]);n.className=r.ok?'ok':'bad';d.textContent=r.detail;li.append(n,d);return li}))}catch(e){$('checks').textContent=e.message}finally{b.disabled=false;refresh()}};
+$('pair').onclick=()=>act($('pair'),$('pairOut'),async()=>[true,t.paired+await post('pair')]);
+$('test').onsubmit=e=>{e.preventDefault();act(e.submitter,$('testOut'),async()=>{const r=await post('test',{number:$('number').value});return[r.ok,`${r.ok?t.soundOk:t.soundBad}: ${t.result(r)}`]})};
+refresh();setInterval(refresh,3000);
+</script></html>

@@ -46,6 +46,16 @@ class Panel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.load(), {"token": "t" * 40, "phone": "AA"})
         self.assertEqual(app.STATE.stat().st_mode & 0o777, 0o600)
 
+    def test_stream_url_from_the_real_reply_format(self):
+        from hfp_mcp.contracts import failure, ok
+        self.assertEqual(app.stream_url(ok({"stream_url": "ws://x"}, state={})), "ws://x")
+        with self.assertRaises(app.Failure):
+            app.stream_url(failure("audio_unavailable", "SCO unavailable"))
+
+    def test_errors_inside_a_session_keep_their_key(self):
+        self.assertEqual(app.failure_key(ExceptionGroup("a", [ExceptionGroup("b", [app.Failure("no_answer")])])), "no_answer")
+        self.assertEqual(app.failure_key(ValueError("private detail")), "failed")
+
     async def test_address_and_peer_come_from_supervisor(self):
         async def info(request):
             self.assertEqual(request.headers["Authorization"], "Bearer s")

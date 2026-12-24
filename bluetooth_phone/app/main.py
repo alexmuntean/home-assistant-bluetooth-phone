@@ -286,6 +286,22 @@ def tone(seconds: float) -> bytes:
                              for n in range(int(RATE * seconds)))).tobytes()
 
 
+def stream_url(reply: dict) -> str:
+    url = (reply.get("result") or {}).get("stream_url")
+    if not reply.get("ok") or not url:
+        log(f"audio: {str(reply.get('error'))[:300]}")
+        raise Failure("no_audio")
+    return url
+
+
+def failure_key(exc: BaseException) -> str:
+    """The MCP client wraps errors raised inside a session in exception groups."""
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    log(f"error: {type(exc).__name__}: {exc}")
+    return str(exc) if isinstance(exc, Failure) else "failed"
+
+
 async def test_call(number: str) -> dict:
     """Rings the number, plays a 3 s tone, measures 10 s of the other side. No audio is kept."""
     phone = load().get("phone")
@@ -314,11 +330,7 @@ async def test_call(number: str) -> dict:
                     raise Failure("no_answer")
                 r = await tool(session, "acquire_audio_stream", call_id=call["id"], owner="mcp_client",
                                request_id=str(uuid.uuid4()))
-                payload = r.get("data", r)
-                if "stream_url" not in payload:
-                    log(f"audio: {str(r.get('error'))[:300]}")
-                    raise Failure("no_audio")
-                return await measure(payload["stream_url"])
+                return await measure(stream_url(r))
             finally:
                 await tool(session, "hangup")
 
@@ -382,8 +394,7 @@ def action(work):
             try:
                 return web.json_response({"result": await work(await request.json())})
             except Exception as exc:
-                log(f"error: {type(exc).__name__}: {exc}")
-                return web.json_response({"error": str(exc) if isinstance(exc, Failure) else "failed"}, status=500)
+                return web.json_response({"error": failure_key(exc)}, status=500)
     return handler
 
 
@@ -401,6 +412,7 @@ async def do_test(body: dict):
     if not NUMBER.match(number) or not (number.startswith("+") or options().get("country")):
         raise Failure("bad_number")
     last_test = await test_call(number)
+    log(f"test call: {json.dumps(last_test)}")
     return last_test
 
 

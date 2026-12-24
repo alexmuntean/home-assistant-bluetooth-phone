@@ -1,0 +1,171 @@
+"""One GPT-Live session over WebSocket."""
+
+import asyncio
+import base64
+import json
+import time
+
+import aiohttp
+
+from . import audio
+
+URL = "wss://api.openai.com/v1/live/sessions"
+START_SECONDS = 10
+CLOSE_SECONDS = 5
+GREETING_SECONDS = 5
+# The model streams silence too. Behind this much queued speech it would only add delay.
+BACKLOG = audio.RATE * 2
+QUEUE_LIMIT = audio.RATE * 2 * 60
+
+
+class LiveError(Exception):
+    pass
+
+
+def session_config(config: dict) -> dict:
+    voice = config["voice"]
+    session = {
+        "model": voice["model"],
+        "store": False,
+        "instructions": config["persona"]["instructions"].strip(),
+        "audio": {"format": {"type": "audio/pcmu", "rate": audio.RATE}, "output": {"voice": voice["voice"]}},
+        "delegation": {"type": "client"},
+    }
+    if voice["speech_eagerness"]:
+        session["speech_eagerness"] = voice["speech_eagerness"]
+    return session
+
+
+class Live:
+    def __init__(self, http: aiohttp.ClientSession, key: str, config: dict, log, url: str = URL):
+        self.http, self.key, self.config, self.log, self.url = http, key, config, log, url
+        self.queue = bytearray()
+        self.fragments: list[dict] = []
+        self.events: dict[str, int] = {}
+        self.usage_seconds = 0.0
+        self.longest_queue = 0.0
+        self.ended = asyncio.Event()
+        self.reason = ""
+        self.spoke = False
+
+    async def __aenter__(self):
+        try:
+            self.ws = await self.http.ws_connect(self.url, headers={"Authorization": f"Bearer {self.key}"},
+                                                 max_msg_size=4 * 1024 * 1024, heartbeat=20)
+        except aiohttp.WSServerHandshakeError as exc:
+            raise LiveError(f"OpenAI refused the connection: HTTP {exc.status}") from None
+        except aiohttp.ClientError as exc:
+            raise LiveError(f"cannot reach OpenAI: {type(exc).__name__}") from None
+        try:
+            await self.send("session.start", session=session_config(self.config))
+            async with asyncio.timeout(START_SECONDS):
+                while (event := await self.receive())["type"] != "session.started":
+                    if event["type"] == "error":
+                        raise LiveError(describe(event))
+        except TimeoutError:
+            await self.ws.close()
+            raise LiveError("OpenAI did not start the session in time") from None
+        except LiveError:
+            await self.ws.close()
+            raise
+        self.tasks = [asyncio.create_task(self.listen()), asyncio.create_task(self.greet())]
+        return self
+
+    async def send(self, type_: str, **fields) -> None:
+        if not self.ws.closed:
+            await self.ws.send_str(json.dumps({"type": type_, **fields}))
+
+    async def receive(self) -> dict:
+        message = await self.ws.receive()
+        if message.type != aiohttp.WSMsgType.TEXT:
+            raise LiveError("OpenAI closed the connection")
+        event = json.loads(message.data)
+        self.events[event["type"]] = self.events.get(event["type"], 0) + 1
+        return event
+
+    async def greet(self) -> None:
+        greeting = self.config["persona"]["greeting"].strip()
+        if not greeting:
+            return
+        await self.send("session.instructions.append", delegation_id=None,
+                        content=f"The call has just been answered. Say this now, then pause and listen: {greeting}")
+        await asyncio.sleep(GREETING_SECONDS)
+        if not self.spoke:
+            self.log("no greeting yet, asking again")
+            await self.send("session.commentary.append", delegation_id=None, content=greeting)
+
+    async def listen(self) -> None:
+        try:
+            while True:
+                await self.handle(await self.receive())
+                if self.reason:
+                    break
+        except (LiveError, aiohttp.ClientError, ConnectionError) as exc:
+            self.reason = self.reason or f"connection_lost: {exc}"
+        finally:
+            self.ended.set()
+
+    async def handle(self, event: dict) -> None:
+        kind = event["type"]
+        if kind == "session.output_audio.delta":
+            self.enqueue(audio.decode(base64.b64decode(event["delta"])))
+        elif kind in ("session.input_transcript.delta", "session.output_transcript.delta"):
+            self.fragments.append({"role": "caller" if "input" in kind else "assistant", "text": event["delta"],
+                                   "start_ms": event["start_ms"], "end_ms": event["end_ms"]})
+        elif kind == "session.delegation.created":
+            await self.send("session.commentary.append", delegation_id=event["delegation"]["id"],
+                            content=self.config["persona"]["unavailable"].strip())
+        elif kind in ("session.usage.updated", "session.closed"):
+            self.usage_seconds = (event.get("usage") or {}).get("seconds", self.usage_seconds)
+            if kind == "session.closed":
+                self.reason = event.get("reason") or "closed"
+        elif kind == "error":
+            self.log(describe(event))
+
+    def enqueue(self, pcm: bytes) -> None:
+        loud = audio.audible(pcm)
+        self.spoke = self.spoke or loud
+        if (loud or len(self.queue) < BACKLOG) and len(self.queue) < QUEUE_LIMIT:
+            self.queue += pcm
+            self.longest_queue = max(self.longest_queue, len(self.queue) / 2 / audio.RATE)
+
+    async def exchange(self, caller: bytes) -> bytes:
+        """Takes 20 ms of the caller and returns the 20 ms to play. The session's clock only moves on caller audio."""
+        await self.send("session.input_audio.append", audio=base64.b64encode(audio.encode(caller)).decode())
+        frame = bytes(self.queue[:audio.FRAME])
+        del self.queue[:audio.FRAME]
+        return frame.ljust(audio.FRAME, b"\0")
+
+    async def __aexit__(self, *_):
+        try:
+            if not self.ended.is_set():
+                await self.send("session.close")
+                async with asyncio.timeout(CLOSE_SECONDS):
+                    await self.ended.wait()
+        except (TimeoutError, aiohttp.ClientError, ConnectionError):
+            self.log("OpenAI did not confirm the end of the session")
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.ws.close()
+
+
+def describe(event: dict) -> str:
+    error = event.get("error") or {}
+    return f"OpenAI error {error.get('code') or error.get('type')}: {str(error.get('message'))[:300]}"
+
+
+async def summarize(http: aiohttp.ClientSession, key: str, config: dict, transcript: str,
+                    url: str = "https://api.openai.com/v1/responses") -> str:
+    body = {"model": config["summary"]["model"], "store": False,
+            "instructions": config["summary"]["instructions"].strip(), "input": transcript}
+    try:
+        async with http.post(url, json=body, headers={"Authorization": f"Bearer {key}"},
+                             timeout=aiohttp.ClientTimeout(total=60)) as response:
+            reply = await response.json(content_type=None)
+            if response.status != 200:
+                raise LiveError(describe(reply))
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        raise LiveError(f"summary: {type(exc).__name__}") from None
+    return "".join(part.get("text", "") for item in reply.get("output", []) if item.get("type") == "message"
+                   for part in item.get("content", [])).strip()

@@ -1,0 +1,9 @@
+[project]
+name = "phone-voice"
+version = "0.1.0"
+description = "OpenAI GPT-Live voice, recording, transcript and summary for phone calls"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.11,<4", "sounddevice>=0.5,<1"]
+
+[tool.uv]
+package = false

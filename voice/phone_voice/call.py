@@ -1,0 +1,59 @@
+import asyncio
+from pathlib import Path
+
+import aiohttp
+
+from .live import Live, LiveError, summarize
+from .record import Recorder, transcript
+
+
+async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Event, log, **urls) -> Path:
+    """Connects a line to GPT-Live until either side ends, then stores what was said. Returns the call's folder."""
+    async with aiohttp.ClientSession() as http:
+        live = Live(http, key, config, log, **({"url": urls["live"]} if "live" in urls else {}))
+        async with live:
+            recorder = Recorder(Path(config["records"]).expanduser(), source)
+            log("connected")
+            try:
+                async with line:
+                    ended_by = await converse(line, live, recorder, stop, config["max_minutes"] * 60)
+            finally:
+                recorder.close()
+        text, problems = transcript(live.fragments), []
+        recorder.write("transcript.txt", text or "(nothing was said)")
+        if text and config["summary"]["model"]:
+            try:
+                recorder.write("summary.md", await summarize(
+                    http, key, config, text, **({"url": urls["summary"]} if "summary" in urls else {})))
+            except LiveError as exc:
+                problems.append(str(exc))
+                log(str(exc))
+        recorder.details(source=source, ended_by=ended_by, model=config["voice"]["model"], voice=config["voice"]["voice"],
+                         billed_seconds=live.usage_seconds, longest_queue_seconds=round(live.longest_queue, 2),
+                         events=live.events, problems=problems)
+        return recorder.folder
+
+
+async def converse(line, live: Live, recorder: Recorder, stop: asyncio.Event, limit: float) -> str:
+    stopping = [asyncio.create_task(stop.wait()), asyncio.create_task(live.ended.wait())]
+    try:
+        while recorder.seconds < limit:
+            reading = asyncio.create_task(line.read())
+            await asyncio.wait([reading, *stopping], return_when=asyncio.FIRST_COMPLETED)
+            if not reading.done():
+                reading.cancel()
+                return "stopped" if stop.is_set() else live.reason
+            caller = reading.result()
+            if caller is None:
+                return "line"
+            if live.ended.is_set():
+                return live.reason
+            assistant = await live.exchange(caller)
+            await line.play(assistant)
+            recorder.add(caller, assistant)
+            if stop.is_set():
+                return "stopped"
+        return "time_limit"
+    finally:
+        for task in stopping:
+            task.cancel()

@@ -34,6 +34,22 @@ Support depends on the adapter and the phone. The panel's checks tell you what w
 | `country` | Two-letter country, needed only for numbers without a country prefix |
 | `sim_number` | Number of the paired SIM, so that it does not call itself |
 
+## Voice assistant (preview)
+
+[`voice`](voice) runs on a computer, not on the Home Assistant device. It connects a
+conversation to OpenAI GPT-Live and keeps a recording, a transcript and a summary of it.
+It is not connected to the phone yet; for now you can talk to it through the computer's microphone.
+
+1. Install [uv](https://docs.astral.sh/uv/) and run `uv sync` in the `voice` folder.
+2. Put your OpenAI API key in `~/.config/phone-voice/openai.key` and run `chmod 600` on that file.
+3. Optional: copy `config.example.toml` to `~/.config/phone-voice/config.toml` and change it.
+4. Put on headphones, so that the assistant does not hear itself, and run
+   `uv run python -m phone_voice mic`. Ctrl+C ends the conversation.
+
+Each conversation gets its own folder in `~/call-records`: `recording.wav` (caller on the left,
+assistant on the right), `transcript.txt`, `summary.md` and `call.json`. Sound and text are sent
+to OpenAI, with storage on their side turned off in each request. OpenAI bills your key.
+
 ## Security
 
 - The app uses the host network, the system D-Bus, `NET_ADMIN` and `NET_RAW`,

@@ -1,0 +1,24 @@
+# Copy to ~/.config/phone-voice/config.toml. The OpenAI key goes in a separate file, never here.
+records = "~/call-records"
+key_file = "~/.config/phone-voice/openai.key"
+max_minutes = 10
+
+[voice]
+model = "gpt-live-1.2"      # or gpt-live-1.1
+voice = "marin"
+speech_eagerness = ""       # low, medium or high; gpt-live-1.2 only
+
+[persona]
+instructions = """
+You are a friendly phone assistant. Speak in short sentences and ask one question at a time.
+Never invent facts. When you do not know something, offer to take a message.
+"""
+greeting = "Hello! I am an AI assistant and this call is recorded. How can I help you?"
+unavailable = "You cannot look anything up during this call. Say so briefly and offer to take a message."
+
+[summary]
+model = "gpt-6-luna"        # empty: no summary
+instructions = """
+Summarize this phone call in a few short lines, in the language of the call:
+who called and why, what was agreed, and what remains to be done. Use only what was said.
+"""

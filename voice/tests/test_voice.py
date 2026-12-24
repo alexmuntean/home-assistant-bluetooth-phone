@@ -1,0 +1,219 @@
+import asyncio
+import base64
+import json
+import math
+import stat
+import sys
+import tempfile
+import unittest
+import wave
+from array import array
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from phone_voice import audio, config, live, record  # noqa: E402
+from phone_voice.call import run_call  # noqa: E402
+from phone_voice.lines import WavFile  # noqa: E402
+
+TONE = array("h", (int(8000 * math.sin(i / 3)) for i in range(audio.RATE // 2))).tobytes()
+
+
+class FakeOpenAI:
+    """Follows the documented protocol; it says nothing about how the real service behaves."""
+
+    def __init__(self, refuse=False, drop=False, summary_status=200):
+        self.refuse, self.drop, self.summary_status = refuse, drop, summary_status
+        self.received, self.auth, self.input_bytes, self.summary_request = [], [], 0, None
+
+    async def __aenter__(self):
+        app = web.Application()
+        app.add_routes([web.get("/live", self.session), web.post("/responses", self.responses)])
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.urls = {"live": f"http://127.0.0.1:{port}/live", "summary": f"http://127.0.0.1:{port}/responses"}
+        return self
+
+    async def __aexit__(self, *_):
+        await self.runner.cleanup()
+
+    async def session(self, request):
+        self.auth.append(request.headers["Authorization"])
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for message in ws:
+            event = json.loads(message.data)
+            if event["type"] == "session.input_audio.append":
+                self.input_bytes += len(base64.b64decode(event["audio"]))
+                if self.drop and self.input_bytes > 1600:
+                    await ws.close()
+                continue
+            self.received.append(event)
+            if event["type"] == "session.start":
+                if self.refuse:
+                    await ws.send_json({"type": "error", "error": {"code": "invalid_model", "message": "no such model"}})
+                    continue
+                await ws.send_json({"type": "session.started", "session": {"id": "s1"}})
+            elif event["type"] == "session.instructions.append":
+                await ws.send_json({"type": "session.output_audio.delta",
+                                    "delta": base64.b64encode(audio.encode(TONE)).decode()})
+                for role, text, at in (("output", "Hello", 100), ("output", " there.", 300), ("input", "Hi, Ana here.", 900)):
+                    await ws.send_json({"type": f"session.{role}_transcript.delta", "delta": text,
+                                        "start_ms": at, "end_ms": at + 100})
+                await ws.send_json({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}})
+                await ws.send_json({"type": "session.usage.updated", "usage": {"seconds": 1}})
+            elif event["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 2}})
+        return ws
+
+    async def responses(self, request):
+        self.summary_request = await request.json()
+        if self.summary_status != 200:
+            return web.json_response({"error": {"code": "bad", "message": "no"}}, status=self.summary_status)
+        return web.json_response({"output": [{"type": "reasoning"}, {"type": "message", "content": [
+            {"type": "output_text", "text": "Ana called."}]}]})
+
+
+class VoiceTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.config = config.load(config.EXAMPLE)
+        self.config["records"] = str(self.root / "records")
+        self.logged = []
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def caller(self, seconds=0.5):
+        path = self.root / "caller.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((1, 2, audio.RATE, 0, "NONE", ""))
+            wav.writeframes(TONE)
+        return WavFile(path, before=0.2, after=seconds)
+
+    async def call(self, server, line=None, stop=None):
+        return await run_call(line or self.caller(), "file", self.config, "secret-key", stop or asyncio.Event(),
+                              self.logged.append, **server.urls)
+
+    async def test_a_call_is_recorded_transcribed_and_summarized(self):
+        async with FakeOpenAI() as server:
+            folder = await self.call(server)
+        start = server.received[0]["session"]
+        self.assertEqual(start["audio"]["format"], {"type": "audio/pcmu", "rate": 8000})
+        self.assertNotIn("speech_eagerness", start)
+        self.assertEqual((folder / "transcript.txt").read_text(),
+                         "[00:00] assistant: Hello there.\n[00:00] caller: Hi, Ana here.\n")
+        self.assertEqual((folder / "summary.md").read_text(), "Ana called.\n")
+        self.assertIn("Ana here", server.summary_request["input"])
+        details = json.loads((folder / "call.json").read_text())
+        self.assertEqual((details["ended_by"], details["billed_seconds"], details["problems"]), ("line", 2, []))
+        with wave.open(str(folder / "recording.wav")) as wav:
+            self.assertEqual((wav.getnchannels(), wav.getframerate()), (2, 8000))
+            self.assertAlmostEqual(wav.getnframes() / 8000, details["seconds"], places=1)
+            both = audio.samples(wav.readframes(wav.getnframes()))
+        self.assertGreater(max(both[0::2]), 7000)
+        self.assertGreater(max(both[1::2]), 7000)
+        self.assertEqual(server.input_bytes, len(both) // 2)
+        delegated = [e for e in server.received if e.get("delegation_id") == "d1"]
+        self.assertEqual([e["type"] for e in delegated], ["session.commentary.append"])
+
+    async def test_files_are_private_and_never_hold_the_key(self):
+        async with FakeOpenAI() as server:
+            folder = await self.call(server)
+        self.assertEqual(server.auth, ["Bearer secret-key"])
+        for path in [folder, *folder.iterdir()]:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0, path)
+        for path in folder.iterdir():
+            self.assertNotIn(b"secret-key", path.read_bytes())
+        self.assertNotIn("secret-key", " ".join(self.logged))
+
+    async def test_a_lost_connection_keeps_the_recording(self):
+        async with FakeOpenAI(drop=True) as server:
+            folder = await self.call(server, self.caller(5))
+        details = json.loads((folder / "call.json").read_text())
+        self.assertTrue(details["ended_by"].startswith("connection_lost"), details)
+        self.assertGreater((folder / "recording.wav").stat().st_size, 1000)
+
+    async def test_a_refused_session_says_why_and_stores_nothing(self):
+        async with FakeOpenAI(refuse=True) as server:
+            with self.assertRaisesRegex(live.LiveError, "invalid_model"):
+                await self.call(server)
+        self.assertFalse((self.root / "records").exists())
+
+    async def test_a_failed_summary_keeps_the_transcript(self):
+        async with FakeOpenAI(summary_status=400) as server:
+            folder = await self.call(server)
+        self.assertTrue((folder / "transcript.txt").exists())
+        self.assertFalse((folder / "summary.md").exists())
+        self.assertEqual(len(json.loads((folder / "call.json").read_text())["problems"]), 1)
+
+    async def test_stop_ends_the_call(self):
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.6, stop.set)
+        async with FakeOpenAI() as server:
+            folder = await self.call(server, self.caller(20), stop)
+        details = json.loads((folder / "call.json").read_text())
+        self.assertEqual(details["ended_by"], "stopped")
+        self.assertLess(details["seconds"], 2)
+
+    async def test_the_time_limit_ends_the_call(self):
+        self.config["max_minutes"] = 0.01
+        async with FakeOpenAI() as server:
+            folder = await self.call(server, self.caller(20))
+        self.assertEqual(json.loads((folder / "call.json").read_text())["ended_by"], "time_limit")
+
+    async def test_silence_does_not_pile_up_behind_speech(self):
+        async with aiohttp.ClientSession() as http:
+            session = live.Live(http, "k", self.config, print)
+            for _ in range(4):
+                session.enqueue(TONE)
+            session.enqueue(bytes(8000))
+            self.assertEqual(len(session.queue), 4 * len(TONE))
+
+    def test_mulaw_matches_g711(self):
+        self.assertEqual(audio.encode(array("h", [0, -1, 32767, -32768, 1000]).tobytes()), b"\xff\x7f\x80\x00\xce")
+        self.assertEqual(audio.samples(audio.decode(b"\xff\x80\x00")).tolist(), [0, 32124, -32124])
+        for value in range(-32000, 32001, 97):
+            back = audio.samples(audio.decode(audio.encode(array("h", [value]).tobytes())))[0]
+            self.assertLessEqual(abs(back - value), max(8, abs(value) / 16))
+
+    def test_speech_eagerness_is_sent_when_set(self):
+        self.config["voice"]["speech_eagerness"] = "low"
+        self.assertEqual(live.session_config(self.config)["speech_eagerness"], "low")
+
+    def test_settings(self):
+        path = self.root / "c.toml"
+        path.write_text('[voice]\nvoice = "willow"\n')
+        loaded = config.load(path)
+        self.assertEqual((loaded["voice"]["voice"], loaded["voice"]["model"]), ("willow", "gpt-live-1.2"))
+        path.write_text('[voice]\nvoise = "willow"\n')
+        with self.assertRaises(config.ConfigError):
+            config.load(path)
+
+    def test_the_key_file_must_be_private_and_filled(self):
+        path = self.root / "key"
+        self.config["key_file"] = str(path)
+        path.touch(mode=0o600)
+        with self.assertRaisesRegex(config.ConfigError, "no OpenAI key"):
+            config.key(self.config)
+        path.write_text("abc\n")
+        path.chmod(0o644)
+        with self.assertRaisesRegex(config.ConfigError, "other users"):
+            config.key(self.config)
+        path.chmod(0o600)
+        self.assertEqual(config.key(self.config), "abc")
+
+    def test_turns_follow_the_clock(self):
+        parts = [{"role": r, "text": t, "start_ms": s, "end_ms": s} for r, t, s in
+                 (("assistant", "One", 0), ("assistant", " two", 65000), ("caller", "Yes", 61000), ("caller", " ", 99000))]
+        self.assertEqual(record.transcript(parts), "[00:00] assistant: One\n[01:01] caller: Yes\n[01:05] assistant: two")
+
+
+if __name__ == "__main__":
+    unittest.main()

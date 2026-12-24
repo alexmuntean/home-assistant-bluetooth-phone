@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+- Reconnect the phone when the link drops.
+- Report a dropped link during the test call, and keep the names of the Bluetooth messages around it.
+
 ## 0.1.4
 
 - The test call says a short message in English, then plays your own voice back and reports speech, not only an open line.

@@ -138,6 +138,29 @@ class Panel(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(len(echo) / 2 / app.RATE, 6, delta=0.2)
         self.assertGreater(app.level(echo), 3000)
 
+    async def test_a_dropped_link_is_an_error(self):
+        async def audio(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_bytes(app.tone(0.02))
+            await ws.close()
+            return ws
+        runner, port = await serve([web.get("/a", audio)])
+        with self.assertRaises(app.Failure) as raised:
+            await app.measure(f"ws://127.0.0.1:{port}/a")
+        await runner.cleanup()
+        self.assertEqual(str(raised.exception), "link_lost")
+
+    def test_trace_keeps_names_only(self):
+        trace = app.Trace()
+        for line in ("> HCI Event: Hardware Error (0x10) plen 1            #7 [hci0] 12:00:05.225101", "        Code: 0x00",
+                     "> ACL Data RX: Handle 11 flags 0x02 dlen 30            #8 [hci0] 12:00:05.300000",
+                     "        41 54 44 2b 34 30 37 30 30 30 30 30 30 30 30 3b  ATD+40700000000;",
+                     "        Address: AA:BB:CC:DD:EE:FF (OUI AA-BB-CC)"):
+            trace.add(line)
+        self.assertEqual(trace.lines, ["12:00:05.225101 > HCI Event: Hardware Error (0x10) plen 1", "    Code: 0x00",
+                                       "12:00:05.300000 > ACL Data RX: Handle 11 flags 0x02 dlen 30"])
+
     def test_log_hides_tokens(self):
         app.log("GET /audio/x?token=abc-DEF_1 HTTP")
         self.assertNotIn("abc-DEF_1", app.log_lines[-1])

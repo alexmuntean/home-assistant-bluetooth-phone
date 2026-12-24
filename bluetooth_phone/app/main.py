@@ -34,6 +34,7 @@ log_lines: list[str] = []
 daemon: asyncio.subprocess.Process | None = None
 busy = asyncio.Lock()
 last_test: dict = {}
+last_trace: list[str] = []
 daemon_url = ""
 visible_name = ""
 ingress_peers: set[str] = set()
@@ -290,6 +291,54 @@ def tone(seconds: float) -> bytes:
                              for n in range(int(RATE * seconds)))).tobytes()
 
 
+class Trace:
+    """Names of the messages between the host and the Bluetooth chip; never audio, numbers or addresses."""
+
+    HEADER = re.compile(r"^[<>@=] .*?(?= {2,}|$)")
+    DETAIL = re.compile(r"^ {8}(Status|Reason|Mode|Role|Interval|Code|Air mode|Link type|Packet type|"
+                        r"Transmission interval|Retransmission window|RX packet length|TX packet length): [^#]*$")
+
+    def __init__(self):
+        self.lines: list[str] = []
+        self.count = 0
+        self.proc = None
+
+    async def __aenter__(self):
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                "stdbuf", "-oL", "btmon", "-t", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            self.reader = asyncio.create_task(self.read())
+        except OSError as exc:
+            log(f"trace unavailable: {exc}")
+        return self
+
+    async def read(self) -> None:
+        async for raw in self.proc.stdout:
+            self.add(re.sub(r"\x1b\[[0-9;]*m", "", raw.decode(errors="replace")).rstrip())
+
+    def add(self, line: str) -> None:
+        header, stamp = self.HEADER.match(line), re.search(r"(\d\d:\d\d:\d\d\.\d+)$", line)
+        if header:
+            self.count += 1
+            name = re.sub(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", "…", header.group(0).split(" {")[0])
+            self.lines.append(f"{stamp.group(1) if stamp else ''} {name}")
+        elif self.DETAIL.match(line):
+            self.lines.append("    " + line.strip())
+        del self.lines[:-400]
+
+    async def __aexit__(self, *_):
+        if self.proc:
+            if self.proc.returncode is None:
+                self.proc.terminate()
+            await self.proc.wait()
+            await asyncio.gather(self.reader, return_exceptions=True)
+
+
+async def traffic() -> str:
+    _, out = await run("hciconfig", adapter())
+    return " ".join(re.findall(r"[RT]X bytes:\d+|sco:\d+|errors:\d+", out))
+
+
 def stream_url(reply: dict) -> str:
     url = (reply.get("result") or {}).get("stream_url")
     if not reply.get("ok") or not url:
@@ -334,7 +383,16 @@ async def test_call(number: str) -> dict:
                     raise Failure("no_answer")
                 r = await tool(session, "acquire_audio_stream", call_id=call["id"], owner="mcp_client",
                                request_id=str(uuid.uuid4()))
-                return await measure(stream_url(r))
+                url = stream_url(r)
+                async with Trace() as trace:
+                    before = await traffic()
+                    try:
+                        return await measure(url)
+                    finally:
+                        await asyncio.sleep(1)
+                        log(f"trace: {trace.count} messages; before {before}; after {await traffic()}")
+                        global last_trace
+                        last_trace = trace.lines[:]
             finally:
                 await tool(session, "hangup")
 
@@ -379,6 +437,9 @@ async def measure(url: str) -> dict:
             heard += message.data
         player.cancel()
         await asyncio.gather(player, return_exceptions=True)
+    if time.monotonic() < end - 0.5:
+        log(f"audio stopped after {len(heard) / 2 / RATE:.1f} s")
+        raise Failure("link_lost")
     voice, step = spoken(), RATE // 5 * 2
     loudest = max((level(voice[i:i + step]) for i in range(0, len(voice), step)), default=0.0)
     return {"seconds": round(len(heard) / 2 / RATE, 1), "gaps": gaps, "level": loudest, "ok": loudest >= SPEECH_LEVEL}
@@ -395,6 +456,10 @@ async def only_ingress(request: web.Request, handler):
 
 async def page(_: web.Request) -> web.Response:
     return web.Response(text=(Path(__file__).parent / "index.html").read_text(), content_type="text/html")
+
+
+async def trace_page(_: web.Request) -> web.Response:
+    return web.Response(text="\n".join(last_trace) or "-")
 
 
 async def status(_: web.Request) -> web.Response:
@@ -429,6 +494,7 @@ async def do_test(body: dict):
     number = re.sub(r"[ .\-]", "", str(body.get("number", "")))
     if not NUMBER.match(number) or not (number.startswith("+") or options().get("country")):
         raise Failure("bad_number")
+    last_test = {}
     last_test = await test_call(number)
     log(f"test call: {json.dumps(last_test)}")
     return last_test
@@ -437,6 +503,7 @@ async def do_test(body: dict):
 async def on_start(app: web.Application) -> None:
     save(token=load().get("token") or secrets.token_urlsafe(48))
     app["boot"] = asyncio.create_task(boot())
+    app["reconnect"] = asyncio.create_task(keep_connected())
 
 
 async def boot() -> None:
@@ -446,9 +513,27 @@ async def boot() -> None:
         log("phone service started" if await start_daemon() else "phone service did NOT start")
 
 
+async def keep_connected() -> None:
+    """The phone does not always return by itself after the link drops."""
+    while True:
+        await asyncio.sleep(30)
+        phone, state = load().get("phone"), await daemon_state()
+        if busy.locked() or not phone or not state or state["connection"]["state"] != "disconnected":
+            continue
+        try:
+            async with streamablehttp_client(f"{daemon_url}/mcp", headers=auth()) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    r = await tool(session, "connect_and_wait", address=phone, timeout_seconds=15)
+                    log("phone reconnected" if r.get("ok") else "phone not in reach")
+        except Exception as exc:
+            log(f"reconnect: {type(exc).__name__}")
+
+
 async def on_stop(app: web.Application) -> None:
-    app["boot"].cancel()
-    await asyncio.gather(app["boot"], return_exceptions=True)
+    for task in (app["boot"], app["reconnect"]):
+        task.cancel()
+    await asyncio.gather(app["boot"], app["reconnect"], return_exceptions=True)
     await stop_daemon()
 
 
@@ -464,7 +549,8 @@ async def ingress_address() -> tuple[str, int]:
 
 async def application() -> web.Application:
     app = web.Application(middlewares=[only_ingress])
-    app.add_routes([web.get("/", page), web.get("/status", status), web.post("/check", action(do_checks)),
+    app.add_routes([web.get("/", page), web.get("/status", status), web.get("/trace", trace_page),
+                    web.post("/check", action(do_checks)),
                     web.post("/pair", action(do_pair)), web.post("/test", action(do_test))])
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)

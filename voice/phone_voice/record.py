@@ -8,6 +8,8 @@ from pathlib import Path
 
 from . import audio
 
+PAUSE_MS = 1000
+
 
 class Recorder:
     def __init__(self, root: Path, source: str):
@@ -56,11 +58,16 @@ class Recorder:
 
 
 def transcript(fragments: list[dict]) -> str:
+    """Both sides can talk at once, so a speaker's words stay in one turn until that speaker pauses."""
     turns: list[dict] = []
+    latest: dict[str, dict] = {}
     for part in sorted(fragments, key=lambda f: f["start_ms"]):
-        if turns and turns[-1]["role"] == part["role"]:
-            turns[-1]["text"] += part["text"]
-        else:
-            turns.append(dict(part))
+        turn = latest.get(part["role"])
+        if turn and (turn is turns[-1] or part["start_ms"] - turn["end_ms"] <= PAUSE_MS):
+            turn["text"] += part["text"]
+            turn["end_ms"] = max(turn["end_ms"], part["end_ms"])
+        elif part["text"].strip():
+            latest[part["role"]] = dict(part)
+            turns.append(latest[part["role"]])
     return "\n".join(f"[{int(t['start_ms'] // 60000):02}:{int(t['start_ms'] // 1000 % 60):02}] "
-                     f"{t['role']}: {' '.join(t['text'].split())}" for t in turns if t["text"].strip())
+                     f"{t['role']}: {' '.join(t['text'].split())}" for t in turns)

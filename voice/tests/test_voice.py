@@ -214,6 +214,13 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
                  (("assistant", "One", 0), ("assistant", " two", 65000), ("caller", "Yes", 61000), ("caller", " ", 99000))]
         self.assertEqual(record.transcript(parts), "[00:00] assistant: One\n[01:01] caller: Yes\n[01:05] assistant: two")
 
+    def test_talking_at_once_keeps_each_sentence_whole(self):
+        parts = [{"role": r, "text": t, "start_ms": s, "end_ms": s + 200} for r, t, s in
+                 (("assistant", "How can I he", 0), ("caller", "Hel", 100), ("assistant", "lp?", 300), ("caller", "lo.", 400),
+                  ("assistant", "Yes?", 2500), ("caller", "It's Ana.", 4000))]
+        self.assertEqual(record.transcript(parts), "[00:00] assistant: How can I help?\n[00:00] caller: Hello.\n"
+                                                   "[00:02] assistant: Yes?\n[00:04] caller: It's Ana.")
+
 
 if __name__ == "__main__":
     unittest.main()

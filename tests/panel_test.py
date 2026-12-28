@@ -240,6 +240,36 @@ class Panel(unittest.IsolatedAsyncioTestCase):
                 await app.assistant_call("+40700000000")
             self.assertEqual(str(raised.exception), wanted)
 
+    async def test_waiting_for_an_answer(self):
+        async def outcome(*states, press=None):
+            left = list(states)
+
+            async def state():
+                return {"call": {"id": "c", "state": left.pop(0) if len(left) > 1 else left[0]}}
+            app.hang_up_now = asyncio.Event()
+            if press:
+                asyncio.get_running_loop().call_later(press, app.hang_up_now.set)
+            original, app.daemon_state = app.daemon_state, state
+            start = time.monotonic()
+            try:
+                return (await app.answered())["state"], time.monotonic() - start
+            except app.Failure as exc:
+                return str(exc), time.monotonic() - start
+            finally:
+                app.daemon_state = original
+        self.assertEqual((await outcome("idle", "dialing", "ringing", "active"))[0], "active")
+        result, seconds = await outcome("dialing", "ringing", "idle")
+        self.assertEqual(result, "call_ended")
+        self.assertLess(seconds, 2)
+        result, seconds = await outcome("ringing", press=0.5)
+        self.assertEqual(result, "stopped")
+        self.assertLess(seconds, 2)
+        original, app.RING_SECONDS = app.RING_SECONDS, 0.5
+        try:
+            self.assertEqual((await outcome("ringing"))[0], "no_answer")
+        finally:
+            app.RING_SECONDS = original
+
     async def test_an_unfinished_hang_up_restarts_the_daemon(self):
         restarted = []
 

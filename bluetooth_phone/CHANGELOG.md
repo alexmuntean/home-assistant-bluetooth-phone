@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Notice at once when the other person declines the call. The hang up button also works while it rings.
+
 ## 0.2.0
 
 - Call with a voice assistant that runs on another computer, over an encrypted link. See the voice folder in the repository.

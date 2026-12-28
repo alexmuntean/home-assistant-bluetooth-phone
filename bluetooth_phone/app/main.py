@@ -25,6 +25,7 @@ RATE = 8000
 FRAME = 320  # 20 ms, 8 kHz s16le mono
 WELCOME = bytes(RATE) + (Path(__file__).parent / "welcome.pcm").read_bytes()  # half a second to lift the phone
 LISTEN_SECONDS = 6
+RING_SECONDS = 60
 SPEECH_LEVEL = 150  # loudest 200 ms; an open line without speech stays near 30
 HFP_AG = "0000111f"
 NUMBER = re.compile(r"^\+?[0-9]{3,15}$")
@@ -374,24 +375,32 @@ async def outgoing(number: str):
                     log(f"connect: {json.dumps(r)[:300]}")
                     raise Failure("not_connected")
             try:
-                r = await tool(session, "dial_and_wait", number=number, timeout_seconds=45)
-                log(f"dial: ok={r.get('ok')} {(r.get('error') or '')!s:.200}")
-                for _ in range(60):
-                    call = (await daemon_state() or {}).get("call", {})
-                    if call.get("state") == "active":
-                        break
-                    if call.get("state") == "idle":
-                        raise Failure("call_ended")
-                    if hang_up_now.is_set():
-                        raise Failure("stopped")
-                    await asyncio.sleep(0.5)
-                else:
-                    raise Failure("no_answer")
+                r = await tool(session, "dial", number=number)
+                if not r.get("ok"):
+                    log(f"dial: {r.get('error')!s:.200}")
+                    raise Failure("failed")
+                call = await answered()
                 r = await tool(session, "acquire_audio_stream", call_id=call["id"], owner="mcp_client",
                                request_id=str(uuid.uuid4()))
                 yield stream_url(r)
             finally:
                 await hang_up(session)
+
+
+async def answered() -> dict:
+    """Waits until somebody picks up. The daemon's own dial_and_wait does not notice a declined call."""
+    start, ringing = time.monotonic(), False
+    while (waited := time.monotonic() - start) < RING_SECONDS:
+        if hang_up_now.is_set():
+            raise Failure("stopped")
+        call = (await daemon_state() or {}).get("call", {})
+        if call.get("state") == "active":
+            return call
+        ringing = ringing or call.get("state") in ("dialing", "ringing")
+        if call.get("state") == "idle" and (ringing or waited > 10):
+            raise Failure("call_ended")
+        await asyncio.sleep(0.3)
+    raise Failure("no_answer")
 
 
 async def hang_up(session: ClientSession) -> None:

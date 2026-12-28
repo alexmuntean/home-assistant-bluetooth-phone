@@ -30,6 +30,7 @@ class FakeOpenAI:
     def __init__(self, refuse=False, drop=False, summary_status=200, words=(" there.",)):
         self.refuse, self.drop, self.summary_status, self.words = refuse, drop, summary_status, words
         self.received, self.auth, self.input_bytes, self.summary_request = [], [], 0, None
+        self.loud_before_greeting = 0
 
     async def __aenter__(self):
         app = web.Application()
@@ -52,7 +53,10 @@ class FakeOpenAI:
         async for message in ws:
             event = json.loads(message.data)
             if event["type"] == "session.input_audio.append":
-                self.input_bytes += len(base64.b64decode(event["audio"]))
+                sound = base64.b64decode(event["audio"])
+                self.input_bytes += len(sound)
+                if len(self.received) < 2:
+                    self.loud_before_greeting += audio.audible(audio.decode(sound))
                 if self.drop and self.input_bytes > 1600:
                     await ws.close()
                 continue
@@ -244,6 +248,29 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details["ended_by"], "line")
         self.assertTrue(mark.exists())
         self.assertLess(asyncio.get_running_loop().time() - started, 10)
+
+    async def test_the_announcement_comes_before_everything_else(self):
+        path = self.root / "announcement.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((1, 2, audio.RATE, 0, "NONE", ""))
+            wav.writeframes(audio.to_bytes(array("h", [3000] * audio.RATE)))
+        self.config["persona"]["announcement"] = str(path)
+        async with FakeOpenAI() as server:
+            folder = await self.call(server, self.caller(2.5))
+        with wave.open(str(folder / "recording.wav")) as wav:
+            both = array("h", wav.readframes(wav.getnframes()))
+        heard = both[1::2]
+        self.assertEqual(set(heard[:audio.RATE // 2]), {0})
+        self.assertEqual(set(heard[audio.RATE // 2:audio.RATE * 3 // 2]), {3000})
+        self.assertGreater(max(heard[audio.RATE * 3 // 2:]), 7000)
+        self.assertEqual(server.loud_before_greeting, 0)
+
+    async def test_a_missing_announcement_stops_the_call(self):
+        self.config["persona"]["announcement"] = str(self.root / "missing.wav")
+        async with FakeOpenAI() as server:
+            with self.assertRaises(OSError):
+                await self.call(server)
+        self.assertEqual(server.received, [])
 
     async def test_waiting_for_people_is_not_silence(self):
         async with aiohttp.ClientSession() as http:

@@ -22,6 +22,7 @@ instructions = """
 You are a friendly phone assistant. Speak in short sentences and ask one question at a time.
 Never invent facts. When you do not know something, offer to take a message.
 """
+announcement = ""           # WAV file (8 kHz, mono, 16-bit) played before the greeting, for example that the call is recorded
 greeting = "Hello! I am an AI assistant and this call is recorded. How can I help you?"
 outgoing_greeting = "Hello! I am an AI assistant and this call is recorded."   # for calls with a task; then she says why she calls
 unavailable = "You cannot look anything up during this call. Say so briefly and offer to take a message."

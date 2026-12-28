@@ -56,6 +56,8 @@ only makes calls that you start; it does not answer incoming calls.
 Before it dials, the app checks that the voice program answers. It hangs up by itself when either side
 goes away, when the sound stops, or after `max_call_minutes` (15 if empty).
 
+To play your own recorded announcement first, set `announcement` in `[persona]`. OpenAI hears nothing of the caller until it is over.
+
 ### Calls from other programs, and questions to people
 
 While `serve` runs, programs of the same user on that computer can start a call through a private socket:

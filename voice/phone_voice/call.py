@@ -4,8 +4,14 @@ from pathlib import Path
 import aiohttp
 
 from . import questions
+from .lines import read_wav
 from .live import Live, LiveError, summarize
 from .record import Recorder, transcript
+
+
+def announcement(config: dict) -> bytes:
+    path = config["persona"]["announcement"]
+    return read_wav(Path(path).expanduser()) if path else b""
 
 
 async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Event, log, about: dict | None = None,
@@ -15,6 +21,7 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
     `about` goes into call.json; `ended` is awaited as soon as the conversation is over, before the summary.
     `task` tells the assistant why it calls; with a `reference`, it can put questions to people through the user's program.
     """
+    recorded = announcement(config)
     async with aiohttp.ClientSession() as http:
         responses = {"url": urls["summary"]} if "summary" in urls else {}
 
@@ -24,6 +31,7 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
                                                    {"question": question, "reference": reference}, log)
 
         live = Live(http, key, config, log, task=task, ask=ask if reference and config["questions"]["command"] else None,
+                    announcement=recorded,
                     **({"url": urls["live"]} if "live" in urls else {}))
         async with live:
             recorder = Recorder(Path(config["records"]).expanduser(), source)

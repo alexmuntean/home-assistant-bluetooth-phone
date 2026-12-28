@@ -24,7 +24,7 @@ from cryptography.x509.oid import NameOID
 
 from . import config as settings
 from .audio import FRAME
-from .call import run_call
+from .call import announcement, run_call
 from .lines import LineError
 from .live import LiveError
 
@@ -188,7 +188,8 @@ class Server:
         try:
             config = settings.load(self.config_path)
             key = settings.key(config)
-        except (settings.ConfigError, ValueError, OSError) as exc:
+            announcement(config)
+        except (settings.ConfigError, LineError, ValueError, OSError) as exc:
             self.log(f"error: {exc}")
             raise web.HTTPServiceUnavailable() from None
         self.line_in_use = True

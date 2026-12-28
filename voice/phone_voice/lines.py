@@ -45,15 +45,21 @@ class Microphone:
         self.stream.close()
 
 
+def read_wav(path: Path) -> bytes:
+    try:
+        with wave.open(str(path)) as wav:
+            if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (RATE, 1, 2):
+                raise LineError(f"{path} must be 8 kHz, mono, 16-bit")
+            return wav.readframes(wav.getnframes())
+    except (wave.Error, EOFError):
+        raise LineError(f"{path} is not a WAV file") from None
+
+
 class WavFile:
     """A recorded caller at real-time pace, with silence around it. For checks without a person."""
 
     def __init__(self, path: Path, before: float = 6, after: float = 12):
-        with wave.open(str(path)) as wav:
-            if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (RATE, 1, 2):
-                raise LineError(f"{path} must be 8 kHz, mono, 16-bit")
-            sound = wav.readframes(wav.getnframes())
-        padded = bytes(int(before * RATE) * 2) + sound + bytes(int(after * RATE) * 2)
+        padded = bytes(int(before * RATE) * 2) + read_wav(path) + bytes(int(after * RATE) * 2)
         self.frames = [padded[i:i + FRAME].ljust(FRAME, b"\0") for i in range(0, len(padded), FRAME)]
 
     async def __aenter__(self):

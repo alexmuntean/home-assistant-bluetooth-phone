@@ -14,6 +14,10 @@ URL = "wss://api.openai.com/v1/live/sessions"
 START_SECONDS = 10
 CLOSE_SECONDS = 5
 GREETING_SECONDS = 5
+# Time to bring the phone to the ear before a recorded announcement starts.
+PICK_UP_SILENCE = bytes(audio.RATE)
+# The greeting takes about this long to arrive, so it is asked for before the announcement is over.
+GREETING_LEAD = audio.RATE
 # The request for help can come before the last words of the caller's text.
 SETTLE_SECONDS = 0.7
 GOODBYE_SECONDS = 3
@@ -54,11 +58,16 @@ def session_config(config: dict, task: str = "", can_ask: bool = False) -> dict:
 
 
 class Live:
-    def __init__(self, http: aiohttp.ClientSession, key: str, config: dict, log, url: str = URL, task: str = "", ask=None):
+    def __init__(self, http: aiohttp.ClientSession, key: str, config: dict, log, url: str = URL, task: str = "", ask=None,
+                 announcement: bytes = b""):
         """`ask` gets the text of the call and the questions asked before, and returns a question and a way to wait for its answer."""
         self.http, self.key, self.config, self.log, self.url, self.task, self.ask = http, key, config, log, url, task, ask
         self.questions: list[dict] = []
         self.waiting = 0
+        self.announcement = bytearray(PICK_UP_SILENCE + announcement if announcement else b"")
+        self.announced = asyncio.Event()
+        if not announcement:
+            self.announced.set()
         self.queue = bytearray()
         self.fragments: list[dict] = []
         self.events: dict[str, int] = {}
@@ -113,6 +122,7 @@ class Live:
         then = "say in one short sentence why you are calling, then pause and listen" if self.task else "then pause and listen"
         if not greeting:
             return
+        await self.announced.wait()
         await self.send("session.instructions.append", delegation_id=None,
                         content=f"The call has just been answered. Say this now, {then}: {greeting}")
         await asyncio.sleep(GREETING_SECONDS)
@@ -225,8 +235,20 @@ class Live:
             self.longest_queue = max(self.longest_queue, len(self.queue) / 2 / audio.RATE)
 
     async def exchange(self, caller: bytes) -> bytes:
-        """Takes 20 ms of the caller and returns the 20 ms to play. The session's clock only moves on caller audio."""
+        """Takes 20 ms of the caller and returns the 20 ms to play. The session's clock only moves on caller audio.
+
+        OpenAI gets silence until the announcement has been played, so nothing is passed on before the caller has heard it.
+        """
+        if self.announcement:
+            caller = audio.SILENCE
         await self.send("session.input_audio.append", audio=base64.b64encode(audio.encode(caller)).decode())
+        if self.announcement:
+            frame = bytes(self.announcement[:audio.FRAME])
+            del self.announcement[:audio.FRAME]
+            self.assistant_at = time.monotonic()
+            if len(self.announcement) <= GREETING_LEAD:
+                self.announced.set()
+            return frame.ljust(audio.FRAME, b"\0")
         frame = bytes(self.queue[:audio.FRAME])
         del self.queue[:audio.FRAME]
         if audio.audible(frame):

@@ -56,6 +56,8 @@ only makes calls that you start in the panel; it does not answer incoming calls.
 Before it dials, the app checks that the voice program answers. It hangs up by itself when either side
 goes away, when the sound stops, or after `max_call_minutes` (15 if empty).
 
+The assistant ends the call after a goodbye, or when nobody speaks for a long time; see `[ending]` in the settings file.
+
 Each conversation gets its own folder in `~/call-records`: `recording.wav` (caller on the left,
 assistant on the right), `transcript.txt`, `summary.md` and `call.json`. Sound and text are sent
 to OpenAI, with storage on their side turned off in each request. OpenAI bills your key.

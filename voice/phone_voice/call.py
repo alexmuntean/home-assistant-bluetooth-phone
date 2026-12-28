@@ -57,6 +57,8 @@ async def converse(line, live: Live, recorder: Recorder, stop: asyncio.Event, li
             assistant = await live.exchange(caller)
             await line.play(assistant)
             recorder.add(caller, assistant)
+            if reason := await live.over():
+                return reason
             if stop.is_set():
                 return "stopped"
         return "time_limit"

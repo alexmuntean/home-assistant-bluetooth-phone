@@ -8,6 +8,10 @@ host = "0.0.0.0"
 port = 8797
 folder = "~/.config/phone-voice/server"
 
+[ending]
+goodbye = ["goodbye"]       # the assistant ends the call after saying one of these; [] turns this off
+silence_seconds = 30        # then she asks whether the caller is still there, and after as long again hangs up; 0: never
+
 [voice]
 model = "gpt-live-1.2"      # or gpt-live-1.1
 voice = "marin"

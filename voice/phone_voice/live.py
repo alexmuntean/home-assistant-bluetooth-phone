@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import re
 import time
 
 import aiohttp
@@ -13,6 +14,9 @@ URL = "wss://api.openai.com/v1/live/sessions"
 START_SECONDS = 10
 CLOSE_SECONDS = 5
 GREETING_SECONDS = 5
+GOODBYE_SECONDS = 3
+# Longer when the caller spoke after the goodbye, so that she can still answer.
+LAST_WORD_SECONDS = 6
 # The model streams silence too. Behind this much queued speech it would only add delay.
 BACKLOG = audio.RATE * 2
 QUEUE_LIMIT = audio.RATE * 2 * 60
@@ -23,11 +27,15 @@ class LiveError(Exception):
 
 
 def session_config(config: dict) -> dict:
-    voice = config["voice"]
+    voice, goodbye = config["voice"], config["ending"]["goodbye"]
+    instructions = config["persona"]["instructions"].strip()
+    if goodbye:
+        instructions += (f'\nWhen the conversation is over, or the caller says goodbye or asks you to hang up, end your last sentence with '
+                         f'"{goodbye[0]}". The call then ends by itself. Never use that word before the end.')
     session = {
         "model": voice["model"],
         "store": False,
-        "instructions": config["persona"]["instructions"].strip(),
+        "instructions": instructions,
         "audio": {"format": {"type": "audio/pcmu", "rate": audio.RATE}, "output": {"voice": voice["voice"]}},
         "delegation": {"type": "client"},
     }
@@ -47,6 +55,10 @@ class Live:
         self.ended = asyncio.Event()
         self.reason = ""
         self.spoke = False
+        self.said = ""
+        self.said_until_ms = 0
+        self.asked = False
+        self.assistant_at = self.caller_at = self.after_goodbye_at = time.monotonic()
 
     async def __aenter__(self):
         try:
@@ -112,6 +124,7 @@ class Live:
         elif kind in ("session.input_transcript.delta", "session.output_transcript.delta"):
             self.fragments.append({"role": "caller" if "input" in kind else "assistant", "text": event["delta"],
                                    "start_ms": event["start_ms"], "end_ms": event["end_ms"]})
+            self.notice("input" in kind, event)
         elif kind == "session.delegation.created":
             await self.send("session.commentary.append", delegation_id=event["delegation"]["id"],
                             content=self.config["persona"]["unavailable"].strip())
@@ -121,6 +134,38 @@ class Live:
                 self.reason = event.get("reason") or "closed"
         elif kind == "error":
             self.log(describe(event))
+
+    def notice(self, caller: bool, event: dict) -> None:
+        if not event["delta"].strip():
+            return
+        now = time.monotonic()
+        if caller:
+            self.caller_at, self.asked = now, False
+            if event["start_ms"] >= self.said_until_ms:
+                self.after_goodbye_at = now
+        else:
+            self.assistant_at = now
+            self.said, self.said_until_ms = (self.said + event["delta"])[-200:], event["end_ms"]
+
+    def said_goodbye(self) -> bool:
+        words = " " + " ".join(re.findall(r"\w+", self.said.casefold()))
+        return any(words.endswith(" " + " ".join(re.findall(r"\w+", phrase.casefold())))
+                   for phrase in self.config["ending"]["goodbye"] if phrase.strip())
+
+    async def over(self) -> str:
+        """Why the assistant should hang up now, or nothing."""
+        now = time.monotonic()
+        if self.said_goodbye() and now - self.assistant_at > GOODBYE_SECONDS and now - self.after_goodbye_at > LAST_WORD_SECONDS:
+            return "goodbye"
+        limit, quiet = self.config["ending"]["silence_seconds"], now - max(self.caller_at, self.assistant_at)
+        if not limit or quiet < limit:
+            return ""
+        if self.asked:
+            return "silence"
+        self.asked, self.assistant_at = True, now
+        await self.send("session.instructions.append", delegation_id=None,
+                        content="Nobody has spoken for a while. Ask once, briefly, whether the caller is still there.")
+        return ""
 
     def enqueue(self, pcm: bytes) -> None:
         loud = audio.audible(pcm)
@@ -134,6 +179,8 @@ class Live:
         await self.send("session.input_audio.append", audio=base64.b64encode(audio.encode(caller)).decode())
         frame = bytes(self.queue[:audio.FRAME])
         del self.queue[:audio.FRAME]
+        if audio.audible(frame):
+            self.assistant_at = time.monotonic()
         return frame.ljust(audio.FRAME, b"\0")
 
     async def __aexit__(self, *_):

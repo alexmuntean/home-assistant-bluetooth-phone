@@ -10,6 +10,7 @@ import unittest
 import wave
 from array import array
 from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -26,8 +27,8 @@ TONE = array("h", (int(8000 * math.sin(i / 3)) for i in range(audio.RATE // 2)))
 class FakeOpenAI:
     """Follows the documented protocol; it says nothing about how the real service behaves."""
 
-    def __init__(self, refuse=False, drop=False, summary_status=200):
-        self.refuse, self.drop, self.summary_status = refuse, drop, summary_status
+    def __init__(self, refuse=False, drop=False, summary_status=200, words=(" there.",)):
+        self.refuse, self.drop, self.summary_status, self.words = refuse, drop, summary_status, words
         self.received, self.auth, self.input_bytes, self.summary_request = [], [], 0, None
 
     async def __aenter__(self):
@@ -64,7 +65,10 @@ class FakeOpenAI:
             elif event["type"] == "session.instructions.append":
                 await ws.send_json({"type": "session.output_audio.delta",
                                     "delta": base64.b64encode(audio.encode(TONE)).decode()})
-                for role, text, at in (("output", "Hello", 100), ("output", " there.", 300), ("input", "Hi, Ana here.", 900)):
+                said = [("output", "Hello", 100), *(("output", w, 300) for w in self.words), ("input", "Hi, Ana here.", 900)]
+                if "still there" in event["content"]:
+                    said = [("output", "Are you still there?", 2000)]
+                for role, text, at in said:
                     await ws.send_json({"type": f"session.{role}_transcript.delta", "delta": text,
                                         "start_ms": at, "end_ms": at + 100})
                 await ws.send_json({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}})
@@ -169,6 +173,40 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         async with FakeOpenAI() as server:
             folder = await self.call(server, self.caller(20))
         self.assertEqual(json.loads((folder / "call.json").read_text())["ended_by"], "time_limit")
+
+    async def test_the_assistant_hangs_up_after_the_goodbye(self):
+        with patch.multiple(live, GOODBYE_SECONDS=0.5, LAST_WORD_SECONDS=1):
+            async with FakeOpenAI(words=(" there. Have a nice day!", "Good", "bye.")) as server:
+                folder = await self.call(server, self.caller(20))
+        details = json.loads((folder / "call.json").read_text())
+        self.assertEqual(details["ended_by"], "goodbye")
+        self.assertLess(details["seconds"], 4)
+        self.assertIn('"goodbye"', server.received[0]["session"]["instructions"])
+
+    async def test_a_silent_call_is_asked_once_and_then_ended(self):
+        self.config["ending"]["silence_seconds"] = 0.7
+        async with FakeOpenAI() as server:
+            folder = await self.call(server, self.caller(20))
+        self.assertEqual(json.loads((folder / "call.json").read_text())["ended_by"], "silence")
+        self.assertEqual(sum("still there" in e.get("content", "") for e in server.received), 1)
+
+    async def test_only_a_final_goodbye_counts(self):
+        async with aiohttp.ClientSession() as http:
+            self.config["ending"]["goodbye"] = ["la revedere"]
+            session = live.Live(http, "k", self.config, print)
+            for said, expected in (("O zi bună!La revedere!", True), ("la  revedere", True), ("Spun la revedere când terminăm.", False),
+                                   ("Bila revedere", False), ("", False)):
+                session.said = said
+                self.assertEqual(session.said_goodbye(), expected, said)
+            session.said, session.said_until_ms = "La revedere!", 1000
+            session.assistant_at = session.after_goodbye_at = -1e9
+            session.notice(True, {"delta": "Încă ceva", "start_ms": 1500, "end_ms": 1900})
+            self.assertEqual(await session.over(), "")
+            session.after_goodbye_at = -1e9
+            session.notice(True, {"delta": "ciao", "start_ms": 500, "end_ms": 700})
+            self.assertEqual(await session.over(), "goodbye")
+            self.config["ending"]["goodbye"] = []
+            self.assertEqual(await session.over(), "")
 
     async def test_silence_does_not_pile_up_behind_speech(self):
         async with aiohttp.ClientSession() as http:

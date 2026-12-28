@@ -56,7 +56,8 @@ only makes calls that you start; it does not answer incoming calls.
 Before it dials, the app checks that the voice program answers. It hangs up by itself when either side
 goes away, when the sound stops, or after `max_call_minutes` (15 if empty).
 
-To play your own recorded announcement first, set `announcement` in `[persona]`. OpenAI hears nothing of the caller until it is over.
+To play your own recorded announcement first, set `announcement` in `[persona]`. The connection to OpenAI is made meanwhile, so that
+the greeting follows at once, and OpenAI hears nothing of the caller until the announcement is over.
 
 ### Calls from other programs, and questions to people
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import time
 import wave
 from pathlib import Path
@@ -45,6 +46,10 @@ class Recorder:
     @property
     def seconds(self) -> float:
         return self.frames * audio.FRAME_SAMPLES / audio.RATE
+
+    def discard(self) -> None:
+        """For a call in which nobody could speak."""
+        shutil.rmtree(self.folder)
 
     def close(self) -> None:
         self.flush()

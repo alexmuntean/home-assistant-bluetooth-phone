@@ -27,7 +27,8 @@ TONE = array("h", (int(8000 * math.sin(i / 3)) for i in range(audio.RATE // 2)))
 class FakeOpenAI:
     """Follows the documented protocol; it says nothing about how the real service behaves."""
 
-    def __init__(self, refuse=False, drop=False, summary_status=200, words=(" there.",)):
+    def __init__(self, refuse=False, drop=False, summary_status=200, words=(" there.",), slow=0):
+        self.slow = slow
         self.refuse, self.drop, self.summary_status, self.words = refuse, drop, summary_status, words
         self.received, self.auth, self.input_bytes, self.summary_request = [], [], 0, None
         self.loud_before_greeting = 0
@@ -48,6 +49,7 @@ class FakeOpenAI:
 
     async def session(self, request):
         self.auth.append(request.headers["Authorization"])
+        await asyncio.sleep(self.slow)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         async for message in ws:
@@ -67,6 +69,8 @@ class FakeOpenAI:
                     continue
                 await ws.send_json({"type": "session.started", "session": {"id": "s1"}})
             elif event["type"] == "session.instructions.append":
+                quiet = base64.b64encode(audio.encode(bytes(audio.RATE * 2))).decode()
+                await ws.send_json({"type": "session.output_audio.delta", "delta": quiet})
                 await ws.send_json({"type": "session.output_audio.delta",
                                     "delta": base64.b64encode(audio.encode(TONE)).decode()})
                 said = [("output", "Hello", 100), *(("output", w, 300) for w in self.words), ("input", "Hi, Ana here.", 900)]
@@ -256,14 +260,28 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
             wav.writeframes(audio.to_bytes(array("h", [3000] * audio.RATE)))
         self.config["persona"]["announcement"] = str(path)
         async with FakeOpenAI() as server:
-            folder = await self.call(server, self.caller(2.5))
+            with patch.object(live, "GREETING_LEAD", 1600):
+                folder = await self.call(server, self.caller(2.5))
+        self.assertTrue((folder / "transcript.txt").read_text().startswith("[00:01] assistant: Hello"))
         with wave.open(str(folder / "recording.wav")) as wav:
             both = array("h", wav.readframes(wav.getnframes()))
         heard = both[1::2]
         self.assertEqual(set(heard[:audio.RATE // 2]), {0})
         self.assertEqual(set(heard[audio.RATE // 2:audio.RATE * 3 // 2]), {3000})
-        self.assertGreater(max(heard[audio.RATE * 3 // 2:]), 7000)
+        self.assertGreater(max(heard[audio.RATE * 3 // 2:audio.RATE * 3 // 2 + 800]), 7000, "the greeting must already be waiting")
         self.assertEqual(server.loud_before_greeting, 0)
+        self.assertLess(server.input_bytes / audio.RATE, 2.6, "the session must wait too")
+        async with FakeOpenAI(slow=1.8) as server:
+            folder = await self.call(server, self.caller(3))
+        with wave.open(str(folder / "recording.wav")) as wav:
+            heard = array("h", wav.readframes(wav.getnframes()))[1::2]
+        self.assertEqual(set(heard[audio.RATE // 2:audio.RATE * 3 // 2]), {3000}, "the announcement must not wait for OpenAI")
+        self.assertGreater(max(heard[audio.RATE * 3 // 2:]), 7000)
+        for options in ({"refuse": True}, {"refuse": True, "slow": 1.8}):
+            async with FakeOpenAI(**options) as server:
+                with self.assertRaisesRegex(live.LiveError, "invalid_model"):
+                    await self.call(server, self.caller(3))
+        self.assertEqual(len(list((self.root / "records").iterdir())), 2)
 
     async def test_a_missing_announcement_stops_the_call(self):
         self.config["persona"]["announcement"] = str(self.root / "missing.wav")

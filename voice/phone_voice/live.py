@@ -16,8 +16,9 @@ CLOSE_SECONDS = 5
 GREETING_SECONDS = 5
 # Time to bring the phone to the ear before a recorded announcement starts.
 PICK_UP_SILENCE = bytes(audio.RATE)
-# The greeting takes about this long to arrive, so it is asked for before the announcement is over.
-GREETING_LEAD = audio.RATE
+# The greeting is asked for this long before the end of the announcement and waits behind it. Until then the session
+# gets no sound: during silence she starts talking by herself, and then introduces herself twice.
+GREETING_LEAD = audio.RATE * 2 * 2
 # The request for help can come before the last words of the caller's text.
 SETTLE_SECONDS = 0.7
 GOODBYE_SECONDS = 3
@@ -66,6 +67,9 @@ class Live:
         self.waiting = 0
         self.announcement = bytearray(PICK_UP_SILENCE + announcement if announcement else b"")
         self.announced = asyncio.Event()
+        self.silent_ms = 0
+        self.ready, self.error, self.ws = False, None, None
+        self.tasks: list[asyncio.Task] = []
         if not announcement:
             self.announced.set()
         self.queue = bytearray()
@@ -82,6 +86,20 @@ class Live:
         self.assistant_at = self.caller_at = self.after_goodbye_at = time.monotonic()
 
     async def __aenter__(self):
+        """An announcement can start at once: the session is opened while it plays."""
+        self.starting = asyncio.create_task(self.connect())
+        if self.announcement:
+            self.starting.add_done_callback(self.connected)
+        else:
+            await self.starting
+        return self
+
+    def connected(self, starting: asyncio.Task) -> None:
+        if not starting.cancelled() and (error := starting.exception()):
+            self.error, self.reason = error, str(error)
+            self.ended.set()
+
+    async def connect(self) -> None:
         try:
             self.ws = await self.http.ws_connect(self.url, headers={"Authorization": f"Bearer {self.key}"},
                                                  max_msg_size=4 * 1024 * 1024, heartbeat=20)
@@ -101,8 +119,8 @@ class Live:
         except LiveError:
             await self.ws.close()
             raise
-        self.tasks = [asyncio.create_task(self.listen()), asyncio.create_task(self.greet())]
-        return self
+        self.ready = True
+        self.tasks += [asyncio.create_task(self.listen()), asyncio.create_task(self.greet())]
 
     async def send(self, type_: str, **fields) -> None:
         if not self.ws.closed:
@@ -124,7 +142,9 @@ class Live:
             return
         await self.announced.wait()
         await self.send("session.instructions.append", delegation_id=None,
-                        content=f"The call has just been answered. Say this now, {then}: {greeting}")
+                        content=f"The call has just been answered. Say this now, {then}: {greeting}\n"
+                                "People need a few seconds to answer. After this greeting stay silent until they speak; you will be told if "
+                                "it takes too long. Do not ask whether they can hear you.")
         await asyncio.sleep(GREETING_SECONDS)
         if not self.spoke:
             self.log("no greeting yet, asking again")
@@ -147,7 +167,7 @@ class Live:
             self.enqueue(audio.decode(base64.b64decode(event["delta"])))
         elif kind in ("session.input_transcript.delta", "session.output_transcript.delta"):
             self.fragments.append({"role": "caller" if "input" in kind else "assistant", "text": event["delta"],
-                                   "start_ms": event["start_ms"], "end_ms": event["end_ms"]})
+                                   "start_ms": event["start_ms"] + self.silent_ms, "end_ms": event["end_ms"] + self.silent_ms})
             self.notice("input" in kind, event)
         elif kind == "session.delegation.created":
             self.tasks.append(asyncio.create_task(self.consult(event["delegation"]["id"])))
@@ -230,6 +250,8 @@ class Live:
     def enqueue(self, pcm: bytes) -> None:
         loud = audio.audible(pcm)
         self.spoke = self.spoke or loud
+        if self.announcement and not self.queue and not loud:
+            return
         if (loud or len(self.queue) < BACKLOG) and len(self.queue) < QUEUE_LIMIT:
             self.queue += pcm
             self.longest_queue = max(self.longest_queue, len(self.queue) / 2 / audio.RATE)
@@ -237,11 +259,14 @@ class Live:
     async def exchange(self, caller: bytes) -> bytes:
         """Takes 20 ms of the caller and returns the 20 ms to play. The session's clock only moves on caller audio.
 
-        OpenAI gets silence until the announcement has been played, so nothing is passed on before the caller has heard it.
+        OpenAI hears nothing of the caller until the announcement has been played.
         """
         if self.announcement:
             caller = audio.SILENCE
-        await self.send("session.input_audio.append", audio=base64.b64encode(audio.encode(caller)).decode())
+        if self.ready and self.announced.is_set():
+            await self.send("session.input_audio.append", audio=base64.b64encode(audio.encode(caller)).decode())
+        else:
+            self.silent_ms += 1000 * audio.FRAME_SAMPLES // audio.RATE
         if self.announcement:
             frame = bytes(self.announcement[:audio.FRAME])
             del self.announcement[:audio.FRAME]
@@ -256,6 +281,12 @@ class Live:
         return frame.ljust(audio.FRAME, b"\0")
 
     async def __aexit__(self, *_):
+        if not self.ready:
+            self.starting.cancel()
+            await asyncio.gather(self.starting, return_exceptions=True)
+            if self.ws:
+                await self.ws.close()
+            return
         try:
             if not self.ended.is_set():
                 await self.send("session.close")

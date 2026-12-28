@@ -33,9 +33,9 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
         live = Live(http, key, config, log, task=task, ask=ask if reference and config["questions"]["command"] else None,
                     announcement=recorded,
                     **({"url": urls["live"]} if "live" in urls else {}))
+        log("started")
         async with live:
             recorder = Recorder(Path(config["records"]).expanduser(), source)
-            log("connected")
             try:
                 async with line:
                     ended_by = await converse(line, live, recorder, stop, config["max_minutes"] * 60)
@@ -43,6 +43,9 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
                 recorder.close()
                 if ended:
                     await ended()
+            if live.error:
+                recorder.discard()
+                raise live.error
         text, problems = transcript(live.fragments), []
         recorder.write("transcript.txt", text or "(nothing was said)")
         if text and config["summary"]["model"]:

@@ -14,6 +14,8 @@ URL = "wss://api.openai.com/v1/live/sessions"
 START_SECONDS = 10
 CLOSE_SECONDS = 5
 GREETING_SECONDS = 5
+# The request for help can come before the last words of the caller's text.
+SETTLE_SECONDS = 0.7
 GOODBYE_SECONDS = 3
 # Longer when the caller spoke after the goodbye, so that she can still answer.
 LAST_WORD_SECONDS = 6
@@ -26,12 +28,19 @@ class LiveError(Exception):
     pass
 
 
-def session_config(config: dict) -> dict:
+def session_config(config: dict, task: str = "", can_ask: bool = False) -> dict:
     voice, goodbye = config["voice"], config["ending"]["goodbye"]
     instructions = config["persona"]["instructions"].strip()
     if goodbye:
         instructions += (f'\nWhen the conversation is over, or the caller says goodbye or asks you to hang up, end your last sentence with '
                          f'"{goodbye[0]}". The call then ends by itself. Never use that word before the end.')
+    if task:
+        instructions += f"\nYou are the one who called. Why you are calling: {task}"
+    if can_ask:
+        instructions += (f"\nYour colleagues can answer questions during the call. {config['questions']['about'].strip()}\n"
+                         "Delegate to the backend when the other person wants to know something that you do not know and a colleague could "
+                         "answer. Never guess instead. Do not delegate for small talk, for what was already answered, or to pass on a message. "
+                         "While you wait, say so once and go on with the conversation.")
     session = {
         "model": voice["model"],
         "store": False,
@@ -45,8 +54,11 @@ def session_config(config: dict) -> dict:
 
 
 class Live:
-    def __init__(self, http: aiohttp.ClientSession, key: str, config: dict, log, url: str = URL):
-        self.http, self.key, self.config, self.log, self.url = http, key, config, log, url
+    def __init__(self, http: aiohttp.ClientSession, key: str, config: dict, log, url: str = URL, task: str = "", ask=None):
+        """`ask` gets the text of the call and the questions asked before, and returns a question and a way to wait for its answer."""
+        self.http, self.key, self.config, self.log, self.url, self.task, self.ask = http, key, config, log, url, task, ask
+        self.questions: list[dict] = []
+        self.waiting = 0
         self.queue = bytearray()
         self.fragments: list[dict] = []
         self.events: dict[str, int] = {}
@@ -69,7 +81,7 @@ class Live:
         except aiohttp.ClientError as exc:
             raise LiveError(f"cannot reach OpenAI: {type(exc).__name__}") from None
         try:
-            await self.send("session.start", session=session_config(self.config))
+            await self.send("session.start", session=session_config(self.config, self.task, bool(self.ask)))
             async with asyncio.timeout(START_SECONDS):
                 while (event := await self.receive())["type"] != "session.started":
                     if event["type"] == "error":
@@ -96,11 +108,13 @@ class Live:
         return event
 
     async def greet(self) -> None:
-        greeting = self.config["persona"]["greeting"].strip()
+        persona = self.config["persona"]
+        greeting = (self.task and persona["outgoing_greeting"].strip()) or persona["greeting"].strip()
+        then = "say in one short sentence why you are calling, then pause and listen" if self.task else "then pause and listen"
         if not greeting:
             return
         await self.send("session.instructions.append", delegation_id=None,
-                        content=f"The call has just been answered. Say this now, then pause and listen: {greeting}")
+                        content=f"The call has just been answered. Say this now, {then}: {greeting}")
         await asyncio.sleep(GREETING_SECONDS)
         if not self.spoke:
             self.log("no greeting yet, asking again")
@@ -126,14 +140,45 @@ class Live:
                                    "start_ms": event["start_ms"], "end_ms": event["end_ms"]})
             self.notice("input" in kind, event)
         elif kind == "session.delegation.created":
-            await self.send("session.commentary.append", delegation_id=event["delegation"]["id"],
-                            content=self.config["persona"]["unavailable"].strip())
+            self.tasks.append(asyncio.create_task(self.consult(event["delegation"]["id"])))
         elif kind in ("session.usage.updated", "session.closed"):
             self.usage_seconds = (event.get("usage") or {}).get("seconds", self.usage_seconds)
             if kind == "session.closed":
                 self.reason = event.get("reason") or "closed"
         elif kind == "error":
             self.log(describe(event))
+
+    async def consult(self, delegation_id: str) -> None:
+        async def tell(content: str) -> None:
+            await self.send("session.commentary.append", delegation_id=delegation_id, content=content)
+
+        if not self.ask or len(self.questions) >= self.config["questions"]["limit"]:
+            await tell(self.config["persona"]["unavailable"].strip())
+            return
+        await asyncio.sleep(SETTLE_SECONDS)
+        entry = {"question": "", "answer": "", "seconds": 0}
+        try:
+            entry["question"], answer = await self.ask(self.fragments, [q["question"] for q in self.questions])
+            if not entry["question"]:
+                await self.send("session.thinking.append", delegation_id=delegation_id,
+                                content="There is no new question for your colleagues. Use what you know; an open question is still being answered.")
+                return
+            self.questions.append(entry)
+            self.waiting += 1
+            start = time.monotonic()
+            try:
+                await tell("Your colleagues have been asked. Say briefly that you are finding out and that it can take a moment.")
+                entry["answer"] = await answer()
+            finally:
+                self.waiting -= 1
+                self.caller_at = time.monotonic()
+                entry["seconds"] = round(time.monotonic() - start, 1)
+        except (LiveError, OSError) as exc:
+            self.log(f"question: {exc}")
+        if entry["answer"]:
+            await tell(f"Your colleagues' answer to \"{entry['question']}\" is: \"{entry['answer']}\". Pass it on in your own words and add nothing.")
+        else:
+            await tell("Your colleagues did not answer. Say so briefly and offer to take a message, so that somebody calls back.")
 
     def notice(self, caller: bool, event: dict) -> None:
         if not event["delta"].strip():
@@ -159,6 +204,11 @@ class Live:
             return "goodbye"
         limit, quiet = self.config["ending"]["silence_seconds"], now - max(self.caller_at, self.assistant_at)
         if not limit or quiet < limit:
+            return ""
+        if self.waiting:
+            self.assistant_at = now
+            await self.send("session.instructions.append", delegation_id=None,
+                            content="Your colleagues have not answered yet. Say in a few words that you are still waiting.")
             return ""
         if self.asked:
             return "silence"
@@ -202,10 +252,13 @@ def describe(event: dict) -> str:
     return f"OpenAI error {error.get('code') or error.get('type')}: {str(error.get('message'))[:300]}"
 
 
-async def summarize(http: aiohttp.ClientSession, key: str, config: dict, transcript: str,
-                    url: str = "https://api.openai.com/v1/responses") -> str:
-    body = {"model": config["summary"]["model"], "store": False,
-            "instructions": config["summary"]["instructions"].strip(), "input": transcript}
+async def summarize(http: aiohttp.ClientSession, key: str, config: dict, transcript: str, **url) -> str:
+    return await respond(http, key, config["summary"]["model"], config["summary"]["instructions"].strip(), transcript, **url)
+
+
+async def respond(http: aiohttp.ClientSession, key: str, model: str, instructions: str, text: str,
+                  url: str = "https://api.openai.com/v1/responses") -> str:
+    body = {"model": model, "store": False, "instructions": instructions, "input": text}
     try:
         async with http.post(url, json=body, headers={"Authorization": f"Bearer {key}"},
                              timeout=aiohttp.ClientTimeout(total=60)) as response:
@@ -213,6 +266,6 @@ async def summarize(http: aiohttp.ClientSession, key: str, config: dict, transcr
             if response.status != 200:
                 raise LiveError(describe(reply))
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-        raise LiveError(f"summary: {type(exc).__name__}") from None
+        raise LiveError(f"text model: {type(exc).__name__}") from None
     return "".join(part.get("text", "") for item in reply.get("output", []) if item.get("type") == "message"
                    for part in item.get("content", [])).strip()

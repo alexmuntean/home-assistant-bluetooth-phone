@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Calls can be started on the computer with the voice program, over a connection that the app keeps open.
+- During such a call the assistant can put a question to people through a program of your choice.
+
 ## 0.2.1
 
 - Notice at once when the other person declines the call. The hang up button also works while it rings.

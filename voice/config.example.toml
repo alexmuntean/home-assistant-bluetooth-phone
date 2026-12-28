@@ -23,7 +23,15 @@ You are a friendly phone assistant. Speak in short sentences and ask one questio
 Never invent facts. When you do not know something, offer to take a message.
 """
 greeting = "Hello! I am an AI assistant and this call is recorded. How can I help you?"
+outgoing_greeting = "Hello! I am an AI assistant and this call is recorded."   # for calls with a task; then she says why she calls
 unavailable = "You cannot look anything up during this call. Say so briefly and offer to take a message."
+
+[questions]                 # what the assistant cannot answer goes to people during the call; only in calls started with a reference
+command = []                # program and arguments; gets {"question", "reference"} as JSON on its input and prints the answer
+wait_seconds = 180
+limit = 5                   # questions in one call
+model = "gpt-6-luna"        # writes the question from the conversation
+about = "Ask them only about what the call is about."
 
 [summary]
 model = "gpt-6-luna"        # empty: no summary

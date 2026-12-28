@@ -240,6 +240,35 @@ class Panel(unittest.IsolatedAsyncioTestCase):
                 await app.assistant_call("+40700000000")
             self.assertEqual(str(raised.exception), wanted)
 
+    async def test_calls_started_on_the_computer(self):
+        class Voice:
+            closed = False
+
+            def __init__(self):
+                self.sent = []
+
+            async def send_json(self, message):
+                self.sent.append((message["type"], message["id"], message.get("error")))
+        called = []
+
+        async def do_call(body, call_id):
+            called.append((body["number"], call_id))
+            if len(called) > 1:
+                raise app.Failure("no_answer")
+        original, app.do_call = app.do_call, do_call
+        try:
+            for expected in ([("dialing", "a", None), ("finished", "a", None)], [("dialing", "a", None), ("finished", "a", "no_answer")]):
+                voice = Voice()
+                await app.dial_for(voice, {"type": "dial", "id": "a", "number": "+40700000000"})
+                self.assertEqual(voice.sent, expected)
+            async with app.busy:
+                voice = Voice()
+                await app.dial_for(voice, {"type": "dial", "id": "b", "number": "+40700000000"})
+                self.assertEqual(voice.sent, [("finished", "b", "busy")])
+        finally:
+            app.do_call = original
+        self.assertEqual(called, [("+40700000000", "a")] * 2)
+
     async def test_waiting_for_an_answer(self):
         async def outcome(*states, press=None):
             left = list(states)

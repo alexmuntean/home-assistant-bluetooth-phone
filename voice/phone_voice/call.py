@@ -3,18 +3,28 @@ from pathlib import Path
 
 import aiohttp
 
+from . import questions
 from .live import Live, LiveError, summarize
 from .record import Recorder, transcript
 
 
 async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Event, log, about: dict | None = None,
-                   ended=None, **urls) -> Path:
+                   ended=None, task: str = "", reference: str = "", **urls) -> Path:
     """Connects a line to GPT-Live until either side ends, then stores what was said. Returns the call's folder.
 
     `about` goes into call.json; `ended` is awaited as soon as the conversation is over, before the summary.
+    `task` tells the assistant why it calls; with a `reference`, it can put questions to people through the user's program.
     """
     async with aiohttp.ClientSession() as http:
-        live = Live(http, key, config, log, **({"url": urls["live"]} if "live" in urls else {}))
+        responses = {"url": urls["summary"]} if "summary" in urls else {}
+
+        async def ask(fragments: list[dict], asked: list[str]):
+            question = await questions.compose(http, key, config["questions"]["model"], transcript(fragments), asked, **responses)
+            return question, lambda: questions.ask(config["questions"]["command"], config["questions"]["wait_seconds"],
+                                                   {"question": question, "reference": reference}, log)
+
+        live = Live(http, key, config, log, task=task, ask=ask if reference and config["questions"]["command"] else None,
+                    **({"url": urls["live"]} if "live" in urls else {}))
         async with live:
             recorder = Recorder(Path(config["records"]).expanduser(), source)
             log("connected")
@@ -30,13 +40,13 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
         if text and config["summary"]["model"]:
             try:
                 recorder.write("summary.md", await summarize(
-                    http, key, config, text, **({"url": urls["summary"]} if "summary" in urls else {})))
+                    http, key, config, text, **responses))
             except LiveError as exc:
                 problems.append(str(exc))
                 log(str(exc))
         recorder.details(source=source, **(about or {}), ended_by=ended_by, model=config["voice"]["model"], voice=config["voice"]["voice"],
                          billed_seconds=live.usage_seconds, longest_queue_seconds=round(live.longest_queue, 2),
-                         events=live.events, problems=problems)
+                         questions=live.questions, events=live.events, problems=problems)
         return recorder.folder
 
 

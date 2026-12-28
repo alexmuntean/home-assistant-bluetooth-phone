@@ -40,7 +40,7 @@ Support depends on the adapter and the phone. The panel's checks tell you what w
 
 [`voice`](voice) runs on a computer, not on the Home Assistant device. It connects a phone call
 to OpenAI GPT-Live and keeps a recording, a transcript and a summary of it. For now the assistant
-only makes calls that you start in the panel; it does not answer incoming calls.
+only makes calls that you start; it does not answer incoming calls.
 
 1. Install [uv](https://docs.astral.sh/uv/) and run `uv sync` in the `voice` folder.
 2. Put your OpenAI API key in `~/.config/phone-voice/openai.key` and run `chmod 600` on that file.
@@ -55,6 +55,21 @@ only makes calls that you start in the panel; it does not answer incoming calls.
 
 Before it dials, the app checks that the voice program answers. It hangs up by itself when either side
 goes away, when the sound stops, or after `max_call_minutes` (15 if empty).
+
+### Calls from other programs, and questions to people
+
+While `serve` runs, programs of the same user on that computer can start a call through a private socket:
+
+```sh
+curl --unix-socket ~/.config/phone-voice/server/control.sock http://voice/calls \
+  -H 'Content-Type: application/json' \
+  -d '{"number": "+40700000000", "task": "Remind Ana of her visit tomorrow at ten.", "reference": "team-chat"}'
+```
+
+`GET /calls/<id>` returns the state, and after the call its summary. With a `reference`, the assistant can ask for help in the middle of
+the call: the program in `[questions]` gets `{"question", "reference"}` as JSON on its input, passes the question to a person or another
+system, and prints the answer, which the assistant then tells the caller. The program is stopped when the call ends. Treat the question as
+untrusted: it is written from what a stranger said on the phone.
 
 The assistant ends the call after a goodbye, or when nobody speaks for a long time; see `[ending]` in the settings file.
 

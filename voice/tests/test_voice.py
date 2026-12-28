@@ -208,6 +208,93 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
             self.config["ending"]["goodbye"] = []
             self.assertEqual(await session.over(), "")
 
+    async def ask_people(self, program, wait=5, **options):
+        """A call in which the assistant needs help; `program` is the Python code that passes on the question."""
+        self.config["questions"].update(command=[sys.executable, "-c", program], wait_seconds=wait)
+        self.config["persona"]["outgoing_greeting"] = "Hello, I am calling you."
+        with patch.object(live, "SETTLE_SECONDS", 0.1):
+            async with FakeOpenAI() as server:
+                folder = await run_call(self.caller(1.5), "outgoing", self.config, "secret-key", asyncio.Event(), self.logged.append,
+                                        task="Remind them of the visit.", reference="team 7", **options, **server.urls)
+        said = [e["content"] for e in server.received if e["type"] == "session.commentary.append"]
+        return json.loads((folder / "call.json").read_text()), said, server
+
+    async def test_a_question_goes_to_people_and_the_answer_comes_back(self):
+        details, said, server = await self.ask_people(
+            "import json, sys; q = json.load(sys.stdin); print('Yes,', q['reference'], 'says:', q['question'])")
+        question, = details["questions"]
+        self.assertEqual((question["question"], question["answer"]), ("Ana called.", "Yes, team 7 says: Ana called."))
+        self.assertIn("Yes, team 7 says", said[-1])
+        self.assertIn("Remind them of the visit.", server.received[0]["session"]["instructions"])
+        self.assertIn("Delegate to the backend", server.received[0]["session"]["instructions"])
+        self.assertIn("Hello, I am calling you.", server.received[1]["content"])
+
+    async def test_no_answer_and_a_broken_program_are_admitted(self):
+        for program in ("import time; time.sleep(30)", "raise SystemExit(1)"):
+            details, said, _ = await self.ask_people(program, wait=0.6)
+            self.assertEqual(details["questions"][0]["answer"], "")
+            self.assertIn("did not answer", said[-1])
+
+    async def test_the_end_of_the_call_stops_the_question_program(self):
+        mark = self.root / "stopped"
+        started = asyncio.get_running_loop().time()
+        details, _, _ = await self.ask_people(
+            f"import pathlib, signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: (pathlib.Path({str(mark)!r}).touch(), sys.exit()))\n"
+            "time.sleep(30)", wait=30)
+        self.assertEqual(details["ended_by"], "line")
+        self.assertTrue(mark.exists())
+        self.assertLess(asyncio.get_running_loop().time() - started, 10)
+
+    async def test_waiting_for_people_is_not_silence(self):
+        async with aiohttp.ClientSession() as http:
+            self.config["ending"]["silence_seconds"] = 5
+            session, sent = live.Live(http, "k", self.config, print), []
+
+            async def send(type_, **fields):
+                sent.append(fields["content"])
+            session.send, session.waiting = send, 1
+            for _ in range(3):
+                session.assistant_at = session.caller_at = -1e9
+                self.assertEqual(await session.over(), "")
+            self.assertEqual(len(sent), 3)
+            self.assertIn("still waiting", sent[0])
+
+    async def test_a_call_started_on_this_computer(self):
+        async def work(connect):
+            async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.root / "server" / "control.sock"))) as local:
+                async def start(**body):
+                    async with local.post("http://voice/calls", json=body) as response:
+                        return response.status, await response.json()
+                self.assertEqual(await start(number="+40700000000"), (503, {"error": "phone_app_not_connected"}))
+                async with connect(path="/control") as app:
+                    self.assertEqual((await start(number="12"))[0], 400)
+                    starting = asyncio.create_task(start(number="+40700000000", task="Say hello.", reference="team 7"))
+                    dial = await app.receive_json()
+                    self.assertEqual((dial["type"], dial["number"]), ("dial", "+40700000000"))
+                    await app.send_json({"type": "dialing", "id": dial["id"]})
+                    status, job = await starting
+                    self.assertEqual((status, job["state"], "task" in job), (200, "dialing", False))
+                    self.assertEqual((await start(number="+40700000000"))[0], 409)
+                    async with connect() as ws:
+                        await ws.send_json({"type": "answered", "direction": "outgoing", "number": "+40700000000", "id": dial["id"]})
+                        for _ in range(40):
+                            await ws.send_bytes(TONE[:audio.FRAME])
+                            await asyncio.sleep(0.02)
+                    async with asyncio.timeout(5):
+                        while job["state"] != "finished":
+                            await asyncio.sleep(0.05)
+                            async with local.get(f"http://voice/calls/{job['id']}") as response:
+                                job = await response.json()
+                    self.assertEqual(job["summary"], "Ana called.\n")
+                    starting = asyncio.create_task(start(number="+40700000000"))
+                    dial = await app.receive_json()
+                    await app.send_json({"type": "finished", "id": dial["id"], "error": "busy"})
+                    status, job = await starting
+                    self.assertEqual((status, job["state"], job["error"]), (502, "failed", "busy"))
+        async with FakeOpenAI() as server:
+            await self.serving(work, server)
+        self.assertIn("Say hello.", server.received[0]["session"]["instructions"])
+
     async def test_silence_does_not_pile_up_behind_speech(self):
         async with aiohttp.ClientSession() as http:
             session = live.Live(http, "k", self.config, print)
@@ -233,8 +320,8 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(running.done())
         token, _, fingerprint = identity(self.root / "server")[2].partition(".")
         async with aiohttp.ClientSession() as http:
-            def connect(token=token, fingerprint=fingerprint):
-                return http.ws_connect(f"https://127.0.0.1:{port}/call", ssl=aiohttp.Fingerprint(bytes.fromhex(fingerprint)),
+            def connect(token=token, fingerprint=fingerprint, path="/call"):
+                return http.ws_connect(f"https://127.0.0.1:{port}{path}", ssl=aiohttp.Fingerprint(bytes.fromhex(fingerprint)),
                                        headers={"Authorization": f"Bearer {token}"})
             try:
                 return await work(connect)

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import ssl
 from pathlib import Path
@@ -103,12 +104,85 @@ class Server:
     def __init__(self, config_path: Path, token: str, stop: asyncio.Event, log, **urls):
         self.config_path, self.token, self.stop, self.log, self.urls = config_path, token, stop, log, urls
         self.line_in_use = False
+        self.phone: web.WebSocketResponse | None = None
+        self.jobs: dict[str, dict] = {}
+        self.replies: dict[str, asyncio.Future] = {}
 
-    async def call(self, request: web.Request) -> web.StreamResponse:
+    def check(self, request: web.Request) -> None:
         sent = request.headers.get("Authorization", "").removeprefix("Bearer ")
         if not hmac.compare_digest(sent.encode(), self.token.encode()):
             self.log(f"refused a connection from {request.remote}: wrong link code")
             raise web.HTTPUnauthorized()
+
+    async def control(self, request: web.Request) -> web.StreamResponse:
+        """The phone app keeps this open, so that calls can be started from this computer."""
+        self.check(request)
+        ws = web.WebSocketResponse(heartbeat=10, max_msg_size=4096)
+        await ws.prepare(request)
+        await self.hang_up_control()
+        self.phone = ws
+        self.log("the phone app is connected")
+        try:
+            async for message in ws:
+                event = json.loads(message.data) if message.type == aiohttp.WSMsgType.TEXT else {}
+                job = self.jobs.get(str(event.get("id")))
+                if job and event.get("type") == "finished" and job["state"] in ("asked", "dialing"):
+                    job.update(state="failed", error=str(event.get("error") or "failed")[:60])
+                if job and (reply := self.replies.pop(job["id"], None)) and not reply.done():
+                    reply.set_result(None)
+        except (ValueError, AttributeError):
+            self.log("the phone app sent something unexpected")
+        finally:
+            if self.phone is ws:
+                self.phone = None
+                self.log("the phone app is not connected")
+                for job in self.jobs.values():
+                    if job["state"] in ("asked", "dialing"):
+                        job.update(state="failed", error="phone_app_not_connected")
+        return ws
+
+    async def hang_up_control(self) -> None:
+        if self.phone:
+            await self.phone.close()
+
+    async def start(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            number, task, reference = (str(body.get(name) or "").strip() for name in ("number", "task", "reference"))
+        except (ValueError, AttributeError):
+            return web.json_response({"error": "bad_request"}, status=400)
+        if not re.fullmatch(r"\+?\d{6,15}", number) or len(task) > 2000 or len(reference) > 200:
+            return web.json_response({"error": "bad_request"}, status=400)
+        if not self.phone:
+            return web.json_response({"error": "phone_app_not_connected"}, status=503)
+        if self.line_in_use or any(job["state"] in ("asked", "dialing", "talking") for job in self.jobs.values()):
+            return web.json_response({"error": "busy"}, status=409)
+        job = {"id": secrets.token_hex(8), "state": "asked", "error": "", "number": number, "task": task, "reference": reference}
+        self.jobs[job["id"]] = job
+        while len(self.jobs) > JOBS:
+            del self.jobs[next(iter(self.jobs))]
+        reply = self.replies[job["id"]] = asyncio.get_running_loop().create_future()
+        try:
+            await self.phone.send_json({"type": "dial", "id": job["id"], "number": number})
+            await asyncio.wait_for(reply, 10)
+        except (TimeoutError, ConnectionError, aiohttp.ClientError):
+            job.update(state="failed", error="phone_app_not_connected")
+        finally:
+            self.replies.pop(job["id"], None)
+        if job["state"] == "asked":
+            job["state"] = "dialing"
+        return web.json_response(self.public(job), status=502 if job["state"] == "failed" else 200)
+
+    async def report(self, request: web.Request) -> web.Response:
+        job = self.jobs.get(request.match_info["id"])
+        return web.json_response(self.public(job)) if job else web.json_response({"error": "unknown_call"}, status=404)
+
+    @staticmethod
+    def public(job: dict) -> dict:
+        return {name: value for name, value in job.items() if name not in ("task", "reference")}
+
+    async def call(self, request: web.Request) -> web.StreamResponse:
+        self.check(request)
         if self.line_in_use:
             raise web.HTTPConflict()
         try:
@@ -121,14 +195,15 @@ class Server:
         try:
             ws = web.WebSocketResponse(heartbeat=10, max_msg_size=64 * 1024)
             await ws.prepare(request)
-            if about := await self.answered(ws):
-                await self.talk(ws, about, config, key)
+            if answered := await self.answered(ws):
+                about, job = answered
+                await self.talk(ws, about, job, config, key)
             await ws.close()
             return ws
         finally:
             self.line_in_use = False
 
-    async def answered(self, ws: web.WebSocketResponse) -> dict | None:
+    async def answered(self, ws: web.WebSocketResponse) -> tuple[dict, dict] | None:
         """Nothing is sent to OpenAI, and nothing is recorded, before somebody picks up."""
         try:
             async with asyncio.timeout(ANSWER_SECONDS):
@@ -139,33 +214,51 @@ class Server:
         if not isinstance(event, dict) or event.get("type") != "answered":
             return None
         return {"direction": "incoming" if event.get("direction") == "incoming" else "outgoing",
-                "number": str(event.get("number") or "")[:32]}
+                "number": str(event.get("number") or "")[:32]}, self.jobs.get(str(event.get("id")), {})
 
-    async def talk(self, ws: web.WebSocketResponse, about: dict, config: dict, key: str) -> None:
+    async def talk(self, ws: web.WebSocketResponse, about: dict, job: dict, config: dict, key: str) -> None:
         line = PhoneLine(ws)
+        job["state"] = "talking"
         receiving = asyncio.create_task(line.receive())
         try:
             self.log(f"{about['direction']} call")
             folder = await run_call(line, about["direction"], config, key, self.stop, self.log, about=about,
-                                    ended=ws.close, **self.urls)
+                                    ended=ws.close, task=job.get("task", ""), reference=job.get("reference", ""), **self.urls)
             self.log(f"saved in {folder}")
+            summary = folder / "summary.md"
+            job.update(state="finished", folder=str(folder), summary=summary.read_text() if summary.exists() else "",
+                       questions=json.loads((folder / "call.json").read_text())["questions"])
         except (LiveError, LineError, OSError) as exc:
             self.log(f"error: {exc}")
+            job.update(state="failed", error="voice_failed")
         finally:
             receiving.cancel()
             await asyncio.gather(receiving, return_exceptions=True)
+
+
+JOBS = 50
 
 
 async def serve(config_path: Path, stop: asyncio.Event, log, **urls) -> None:
     place = settings.load(config_path)["server"]
     context, token, _ = identity(Path(place["folder"]).expanduser())
     app = web.Application()
-    app.add_routes([web.get("/call", Server(config_path, token, stop, log, **urls).call)])
+    server = Server(config_path, token, stop, log, **urls)
+    app.add_routes([web.get("/call", server.call), web.get("/control", server.control)])
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=70)
+    local = web.Application()
+    local.add_routes([web.post("/calls", server.start), web.get("/calls/{id}", server.report)])
+    local_runner = web.AppRunner(local, access_log=None)
     await runner.setup()
+    await local_runner.setup()
+    socket_path = Path(place["folder"]).expanduser() / "control.sock"
     try:
+        await web.UnixSite(local_runner, str(socket_path)).start()
+        socket_path.chmod(0o600)
         await web.TCPSite(runner, place["host"], place["port"], ssl_context=context).start()
         log(f"waiting for calls on port {place['port']}")
         await stop.wait()
     finally:
+        await server.hang_up_control()
+        await local_runner.cleanup()
         await runner.cleanup()

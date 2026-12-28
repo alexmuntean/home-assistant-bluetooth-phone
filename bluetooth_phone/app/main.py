@@ -433,7 +433,7 @@ async def test_call(number: str) -> dict:
 
 
 @asynccontextmanager
-async def voice_link():
+async def voice_link(path: str = "/call"):
     """The encrypted connection to the voice program on the computer, recognised by its certificate."""
     address, code = options().get("voice_address"), options().get("voice_code") or ""
     if not address or not code:
@@ -446,7 +446,7 @@ async def voice_link():
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as http:
         try:
             async with asyncio.timeout(8):
-                ws = await http.ws_connect(f"https://{address}/call", ssl=pinned, heartbeat=10,
+                ws = await http.ws_connect(f"https://{address}{path}", ssl=pinned, heartbeat=10,
                                            headers={"Authorization": f"Bearer {token}"})
         except aiohttp.ServerFingerprintMismatch:
             raise Failure("voice_code") from None
@@ -487,10 +487,10 @@ class Pace:
         return pcm
 
 
-async def assistant_call(number: str) -> dict:
+async def assistant_call(number: str, call_id: str | None = None) -> dict:
     """The voice program must be reachable before anybody's phone rings."""
     async with voice_link() as voice, outgoing(number) as url:
-        await voice.send_json({"type": "answered", "direction": "outgoing", "number": number})
+        await voice.send_json({"type": "answered", "direction": "outgoing", "number": number, "id": call_id})
         return await relay(url, voice)
 
 
@@ -656,14 +656,55 @@ async def do_test(body: dict):
     return last_test
 
 
-async def do_call(body: dict):
+async def do_call(body: dict, call_id: str | None = None):
     global last_call
     number = wanted_number(body)
     hang_up_now.clear()
     last_call = {}
-    last_call = await assistant_call(number)
+    last_call = await assistant_call(number, call_id)
     log(f"assistant call: {json.dumps(last_call)}")
     return last_call
+
+
+async def dial_for(voice, event: dict) -> None:
+    """A call that was started on the computer with the voice program."""
+    call_id, error = event.get("id"), None
+    if busy.locked():
+        error = "busy"
+    else:
+        async with busy:
+            try:
+                await voice.send_json({"type": "dialing", "id": call_id})
+                await do_call({"number": event.get("number")}, call_id)
+            except Exception as exc:
+                error = failure_key(exc)
+    if not voice.closed:
+        await voice.send_json({"type": "finished", "id": call_id, "error": error})
+
+
+async def follow_voice_program() -> None:
+    """The connection goes from here to the computer, so that the computer needs no way into Home Assistant."""
+    said, calls = None, set()
+    while True:
+        try:
+            async with voice_link("/control") as voice:
+                log("connected to the voice program")
+                said = None
+                async for message in voice:
+                    event = json.loads(message.data) if message.type == aiohttp.WSMsgType.TEXT else {}
+                    if event.get("type") == "dial":
+                        calls.add(task := asyncio.create_task(dial_for(voice, event)))
+                        task.add_done_callback(calls.discard)
+            log("lost the voice program")
+        except Failure as exc:
+            if str(exc) != said:
+                said = str(exc)
+                log(f"voice program: {said}")
+            if said == "voice_not_set":
+                return
+        except (ValueError, AttributeError, aiohttp.ClientError, ConnectionError) as exc:
+            log(f"voice program: {type(exc).__name__}")
+        await asyncio.sleep(10)
 
 
 async def do_voice_check(_: dict):
@@ -680,6 +721,7 @@ async def on_start(app: web.Application) -> None:
     save(token=load().get("token") or secrets.token_urlsafe(48))
     app["boot"] = asyncio.create_task(boot())
     app["reconnect"] = asyncio.create_task(keep_connected())
+    app["voice"] = asyncio.create_task(follow_voice_program())
 
 
 async def boot() -> None:
@@ -707,9 +749,10 @@ async def keep_connected() -> None:
 
 
 async def on_stop(app: web.Application) -> None:
-    for task in (app["boot"], app["reconnect"]):
+    tasks = [app[name] for name in ("boot", "reconnect", "voice")]
+    for task in tasks:
         task.cancel()
-    await asyncio.gather(app["boot"], app["reconnect"], return_exceptions=True)
+    await asyncio.gather(*tasks, return_exceptions=True)
     await stop_daemon()
 
 

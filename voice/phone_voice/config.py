@@ -1,4 +1,5 @@
 import copy
+import re
 import tomllib
 from pathlib import Path
 
@@ -10,13 +11,18 @@ class ConfigError(Exception):
     pass
 
 
-def load(path: Path = DEFAULT_PATH) -> dict:
-    """The example file holds the defaults; the user's file overrides them."""
+def load(path: Path = DEFAULT_PATH, profile: str = "") -> dict:
+    """The example file holds the defaults; the user's file overrides them, and a profile, such as another company, overrides that."""
     config = tomllib.loads(EXAMPLE.read_text())
     if path.exists():
         config = merge(config, tomllib.loads(path.read_text()))
     elif path != DEFAULT_PATH:
         raise ConfigError(f"{path} does not exist")
+    if profile:
+        file = path.parent / "profiles" / f"{profile}.toml"
+        if not re.fullmatch(r"[a-z0-9_-]{1,40}", profile) or not file.exists():
+            raise ConfigError(f"unknown profile: {profile[:40]}")
+        config = merge(config, tomllib.loads(file.read_text()))
     return config
 
 

@@ -155,7 +155,7 @@ class Server:
 
     async def send_result(self, job: dict) -> None:
         try:
-            if command := settings.load(self.config_path)["result"]["command"]:
+            if command := settings.load(self.config_path, job["profile"])["result"]["command"]:
                 await questions.run(command, RESULT_SECONDS, job, self.log)
         except (settings.ConfigError, ValueError, OSError) as exc:
             self.log(f"result of the call: {exc}")
@@ -168,15 +168,24 @@ class Server:
         try:
             body = await request.json()
             number, task, reference = (str(body.get(name) or "").strip() for name in ("number", "task", "reference"))
+            profile = str(body.get("profile") or "").strip()
         except (ValueError, AttributeError):
             return web.json_response({"error": "bad_request"}, status=400)
         if not re.fullmatch(r"\+?\d{6,15}", number) or len(task) > 2000 or len(reference) > 200:
             return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            announcement(settings.load(self.config_path, profile))
+        except settings.ConfigError as exc:
+            return web.json_response({"error": "unknown_profile" if "profile" in str(exc) else "bad_settings"}, status=400)
+        except (LineError, ValueError, OSError) as exc:
+            self.log(f"error: {exc}")
+            return web.json_response({"error": "bad_settings"}, status=503)
         if not self.phone:
             return web.json_response({"error": "phone_app_not_connected"}, status=503)
         if self.line_in_use or any(job["state"] in ("asked", "dialing", "talking") for job in self.jobs.values()):
             return web.json_response({"error": "busy"}, status=409)
-        job = {"id": secrets.token_hex(8), "state": "asked", "error": "", "number": number, "task": task, "reference": reference}
+        job = {"id": secrets.token_hex(8), "state": "asked", "error": "", "number": number, "task": task, "reference": reference,
+               "profile": profile}
         self.jobs[job["id"]] = job
         while len(self.jobs) > JOBS:
             del self.jobs[next(iter(self.jobs))]
@@ -215,6 +224,8 @@ class Server:
             await ws.prepare(request)
             if answered := await self.answered(ws):
                 about, job = answered
+                if job.get("profile"):
+                    config, about = settings.load(self.config_path, job["profile"]), {**about, "profile": job["profile"]}
                 await self.talk(ws, about, job, config, key)
             await ws.close()
             return ws

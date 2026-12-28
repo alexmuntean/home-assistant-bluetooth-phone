@@ -68,6 +68,9 @@ curl --unix-socket ~/.config/phone-voice/server/control.sock http://voice/calls 
   -d '{"number": "+40700000000", "task": "Remind Ana of her visit tomorrow at ten.", "reference": "team-chat"}'
 ```
 
+With `"profile": "name"`, the settings in `~/.config/phone-voice/profiles/name.toml` replace those in `config.toml` for that call,
+so that one phone can speak for several companies.
+
 `GET /calls/<id>` returns the state, and after the call its summary. With a `reference`, the assistant can ask for help in the middle of
 the call: the program in `[questions]` gets `{"question", "reference"}` as JSON on its input, passes the question to a person or another
 system, and prints the answer, which the assistant then tells the caller. The program is stopped when the call ends. The program in

@@ -290,6 +290,9 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         program, results = self.root / "result.py", self.root / "results.txt"
         program.write_text(f"import sys\nopen({str(results)!r}, 'a').write(sys.stdin.read() + '\\n')\n")
 
+        (self.root / "profiles").mkdir()
+        (self.root / "profiles" / "other.toml").write_text('[persona]\ninstructions = "You work for another company."\n')
+
         async def outcome(count):
             async with asyncio.timeout(5):
                 while not results.exists() or len(results.read_text().splitlines()) < count:
@@ -304,7 +307,9 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await start(number="+40700000000"), (503, {"error": "phone_app_not_connected"}))
                 async with connect(path="/control") as app:
                     self.assertEqual((await start(number="12"))[0], 400)
-                    starting = asyncio.create_task(start(number="+40700000000", task="Say hello.", reference="team 7"))
+                    for wrong in ("missing", "../c"):
+                        self.assertEqual(await start(number="+40700000000", profile=wrong), (400, {"error": "unknown_profile"}))
+                    starting = asyncio.create_task(start(number="+40700000000", task="Say hello.", reference="team 7", profile="other"))
                     dial = await app.receive_json()
                     self.assertEqual((dial["type"], dial["number"]), ("dial", "+40700000000"))
                     await app.send_json({"type": "dialing", "id": dial["id"]})
@@ -341,6 +346,7 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(results.read_text().splitlines()), 2)
         async with FakeOpenAI() as server:
             await self.serving(work, server, more=f'[result]\ncommand = ["{sys.executable}", "{program}"]\n')
+        self.assertIn("You work for another company.", server.received[0]["session"]["instructions"])
         self.assertIn("Say hello.", server.received[0]["session"]["instructions"])
 
     async def test_silence_does_not_pile_up_behind_speech(self):

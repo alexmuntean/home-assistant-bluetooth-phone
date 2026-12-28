@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import math
+import socket
 import stat
 import sys
 import tempfile
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from phone_voice import audio, config, live, record  # noqa: E402
 from phone_voice.call import run_call  # noqa: E402
 from phone_voice.lines import WavFile  # noqa: E402
+from phone_voice.server import identity, serve  # noqa: E402
 
 TONE = array("h", (int(8000 * math.sin(i / 3)) for i in range(audio.RATE // 2))).tobytes()
 
@@ -175,6 +177,88 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
                 session.enqueue(TONE)
             session.enqueue(bytes(8000))
             self.assertEqual(len(session.queue), 4 * len(TONE))
+
+    async def serving(self, work, server, key="secret-key"):
+        """Runs `work(connect, folder)` against the real server; connect() opens the app's side of a call."""
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        (self.root / "key").write_text(key)
+        (self.root / "key").chmod(0o600)
+        path = self.root / "c.toml"
+        path.write_text(f'records = "{self.root}/records"\nkey_file = "{self.root}/key"\n'
+                        f'[server]\nhost = "127.0.0.1"\nport = {port}\nfolder = "{self.root}/server"\n')
+        stop = asyncio.Event()
+        running = asyncio.create_task(serve(path, stop, self.logged.append, **server.urls))
+        while not any("waiting" in line for line in self.logged):
+            await asyncio.sleep(0.02)
+            self.assertFalse(running.done())
+        token, _, fingerprint = identity(self.root / "server")[2].partition(".")
+        async with aiohttp.ClientSession() as http:
+            def connect(token=token, fingerprint=fingerprint):
+                return http.ws_connect(f"https://127.0.0.1:{port}/call", ssl=aiohttp.Fingerprint(bytes.fromhex(fingerprint)),
+                                       headers={"Authorization": f"Bearer {token}"})
+            try:
+                return await work(connect)
+            finally:
+                stop.set()
+                await running
+
+    async def test_a_phone_call_through_the_server(self):
+        async def work(connect):
+            async with connect() as ws:
+                with self.assertRaises(aiohttp.WSServerHandshakeError) as second:
+                    await connect()
+                self.assertEqual(second.exception.status, 409)
+                await ws.send_json({"type": "answered", "direction": "outgoing", "number": "+40700000000"})
+                heard = bytearray()
+                for n in range(75):
+                    await ws.send_bytes(TONE[:audio.FRAME])
+                    await asyncio.sleep(0.02)
+                try:
+                    while (message := await ws.receive(timeout=0.3)).type == aiohttp.WSMsgType.BINARY:
+                        heard += message.data
+                except TimeoutError:
+                    pass
+            async with asyncio.timeout(5):
+                while not any("saved" in line for line in self.logged):
+                    await asyncio.sleep(0.02)
+            return heard
+        async with FakeOpenAI() as server:
+            heard = await self.serving(work, server)
+        self.assertGreater(max(audio.samples(bytes(heard))), 7000)
+        folder, = (self.root / "records").iterdir()
+        self.assertTrue(folder.name.endswith(" outgoing"))
+        details = json.loads((folder / "call.json").read_text())
+        self.assertEqual((details["direction"], details["number"], details["ended_by"]), ("outgoing", "+40700000000", "line"))
+        self.assertEqual((folder / "summary.md").read_text(), "Ana called.\n")
+        self.assertNotIn("+40700000000", " ".join(self.logged))
+
+    async def test_only_the_app_with_the_link_code_gets_in(self):
+        async def work(connect):
+            with self.assertRaises(aiohttp.WSServerHandshakeError) as refused:
+                await connect(token="wrong")
+            self.assertEqual(refused.exception.status, 401)
+            with self.assertRaises(aiohttp.ServerFingerprintMismatch):
+                await connect(fingerprint="0" * 64)
+            async with connect() as ws:
+                await ws.send_json({"type": "something else"})
+                self.assertEqual((await ws.receive(timeout=2)).type, aiohttp.WSMsgType.CLOSE)
+        async with FakeOpenAI() as server:
+            await self.serving(work, server)
+        self.assertEqual(server.received, [])
+        self.assertFalse((self.root / "records").exists())
+        for path in [self.root / "server", *(self.root / "server").iterdir()]:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0, path)
+
+    async def test_the_phone_is_released_when_openai_refuses(self):
+        async def work(connect):
+            async with connect() as ws:
+                await ws.send_json({"type": "answered", "direction": "incoming", "number": None})
+                self.assertEqual((await ws.receive(timeout=3)).type, aiohttp.WSMsgType.CLOSE)
+        async with FakeOpenAI(refuse=True) as server:
+            await self.serving(work, server)
+        self.assertIn("invalid_model", " ".join(self.logged))
 
     def test_mulaw_matches_g711(self):
         self.assertEqual(audio.encode(array("h", [0, -1, 32767, -32768, 1000]).tobytes()), b"\xff\x7f\x80\x00\xce")

@@ -3,6 +3,11 @@ records = "~/call-records"
 key_file = "~/.config/phone-voice/openai.key"
 max_minutes = 10
 
+[server]                    # for calls from the Bluetooth Phone app
+host = "0.0.0.0"
+port = 8797
+folder = "~/.config/phone-voice/server"
+
 [voice]
 model = "gpt-live-1.2"      # or gpt-live-1.1
 voice = "marin"

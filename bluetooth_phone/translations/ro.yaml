@@ -11,3 +11,12 @@ configuration:
   sim_number:
     name: Numărul SIM-ului împerecheat
     description: Opțional, cu prefix de țară. Împiedică telefonul să se sune singur.
+  voice_address:
+    name: Adresa programului de voce
+    description: Calculatorul pe care rulează programul de voce, ca adresă:port. Dă-i calculatorului o adresă fixă.
+  voice_code:
+    name: Codul de legătură
+    description: Îl afișează programul de voce cu "python -m phone_voice code". Nu îl arăta nimănui.
+  max_call_minutes:
+    name: Durata maximă a unui apel cu asistenta, în minute
+    description: Aplicația închide apelul după acest timp. Dacă e gol, 15.

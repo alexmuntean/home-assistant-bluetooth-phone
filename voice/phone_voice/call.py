@@ -7,8 +7,12 @@ from .live import Live, LiveError, summarize
 from .record import Recorder, transcript
 
 
-async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Event, log, **urls) -> Path:
-    """Connects a line to GPT-Live until either side ends, then stores what was said. Returns the call's folder."""
+async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Event, log, about: dict | None = None,
+                   ended=None, **urls) -> Path:
+    """Connects a line to GPT-Live until either side ends, then stores what was said. Returns the call's folder.
+
+    `about` goes into call.json; `ended` is awaited as soon as the conversation is over, before the summary.
+    """
     async with aiohttp.ClientSession() as http:
         live = Live(http, key, config, log, **({"url": urls["live"]} if "live" in urls else {}))
         async with live:
@@ -19,6 +23,8 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
                     ended_by = await converse(line, live, recorder, stop, config["max_minutes"] * 60)
             finally:
                 recorder.close()
+                if ended:
+                    await ended()
         text, problems = transcript(live.fragments), []
         recorder.write("transcript.txt", text or "(nothing was said)")
         if text and config["summary"]["model"]:
@@ -28,7 +34,7 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
             except LiveError as exc:
                 problems.append(str(exc))
                 log(str(exc))
-        recorder.details(source=source, ended_by=ended_by, model=config["voice"]["model"], voice=config["voice"]["voice"],
+        recorder.details(source=source, **(about or {}), ended_by=ended_by, model=config["voice"]["model"], voice=config["voice"]["voice"],
                          billed_seconds=live.usage_seconds, longest_queue_seconds=round(live.longest_queue, 2),
                          events=live.events, problems=problems)
         return recorder.folder

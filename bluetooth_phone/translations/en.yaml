@@ -11,3 +11,12 @@ configuration:
   sim_number:
     name: Number of the paired SIM
     description: Optional, with country prefix. Prevents the phone from calling itself.
+  voice_address:
+    name: Voice program address
+    description: The computer that runs the voice program, as address:port. Give that computer a fixed address.
+  voice_code:
+    name: Link code
+    description: Printed by the voice program with "python -m phone_voice code". Keep it secret.
+  max_call_minutes:
+    name: Longest assistant call, in minutes
+    description: The app hangs up after this time. 15 if empty.

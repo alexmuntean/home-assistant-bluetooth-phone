@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Call with a voice assistant that runs on another computer, over an encrypted link. See the voice folder in the repository.
+- Hang up button. The phone service is restarted when a call does not end by itself.
+
 ## 0.1.5
 
 - Reconnect the phone when the link drops.

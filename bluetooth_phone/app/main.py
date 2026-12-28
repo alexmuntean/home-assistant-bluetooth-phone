@@ -1,4 +1,4 @@
-"""Bluetooth check, pairing and a test call, on top of the unmodified hfp-mcp daemon."""
+"""Bluetooth check, pairing, a test call and calls with the voice assistant, on top of the unmodified hfp-mcp daemon."""
 
 import array
 import asyncio
@@ -11,6 +11,7 @@ import signal
 import socket
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import aiohttp
@@ -35,6 +36,8 @@ daemon: asyncio.subprocess.Process | None = None
 busy = asyncio.Lock()
 last_test: dict = {}
 last_trace: list[str] = []
+last_call: dict = {}
+hang_up_now = asyncio.Event()
 daemon_url = ""
 visible_name = ""
 ingress_peers: set[str] = set()
@@ -355,8 +358,9 @@ def failure_key(exc: BaseException) -> str:
     return str(exc) if isinstance(exc, Failure) else "failed"
 
 
-async def test_call(number: str) -> dict:
-    """Rings the number and echoes what the other side says. No audio is kept."""
+@asynccontextmanager
+async def outgoing(number: str):
+    """Rings the number and yields the address of the call's sound once somebody answers. Always hangs up at the end."""
     phone = load().get("phone")
     if not phone:
         raise Failure("not_paired")
@@ -369,32 +373,168 @@ async def test_call(number: str) -> dict:
                 if not r.get("ok"):
                     log(f"connect: {json.dumps(r)[:300]}")
                     raise Failure("not_connected")
-            r = await tool(session, "dial_and_wait", number=number, timeout_seconds=45)
-            log(f"dial: ok={r.get('ok')} {(r.get('error') or '')!s:.200}")
             try:
+                r = await tool(session, "dial_and_wait", number=number, timeout_seconds=45)
+                log(f"dial: ok={r.get('ok')} {(r.get('error') or '')!s:.200}")
                 for _ in range(60):
                     call = (await daemon_state() or {}).get("call", {})
                     if call.get("state") == "active":
                         break
                     if call.get("state") == "idle":
                         raise Failure("call_ended")
+                    if hang_up_now.is_set():
+                        raise Failure("stopped")
                     await asyncio.sleep(0.5)
                 else:
                     raise Failure("no_answer")
                 r = await tool(session, "acquire_audio_stream", call_id=call["id"], owner="mcp_client",
                                request_id=str(uuid.uuid4()))
-                url = stream_url(r)
-                async with Trace() as trace:
-                    before = await traffic()
-                    try:
-                        return await measure(url)
-                    finally:
-                        await asyncio.sleep(1)
-                        log(f"trace: {trace.count} messages; before {before}; after {await traffic()}")
-                        global last_trace
-                        last_trace = trace.lines[:]
+                yield stream_url(r)
             finally:
-                await tool(session, "hangup")
+                await hang_up(session)
+
+
+async def hang_up(session: ClientSession) -> None:
+    """A call left open costs money, so when the daemon does not confirm the end, it is restarted, which drops the call."""
+    try:
+        async with asyncio.timeout(15):
+            await tool(session, "hangup")
+            for _ in range(10):
+                state = await daemon_state()
+                if state and state.get("call", {}).get("state") == "idle":
+                    return
+                await asyncio.sleep(0.5)
+    except Exception as exc:
+        log(f"hang up: {type(exc).__name__}")
+    log("the call did not end, restarting the phone service")
+    await start_daemon()
+
+
+async def test_call(number: str) -> dict:
+    """Echoes what the other side says. No audio is kept."""
+    async with outgoing(number) as url, Trace() as trace:
+        before = await traffic()
+        try:
+            return await measure(url)
+        finally:
+            await asyncio.sleep(1)
+            log(f"trace: {trace.count} messages; before {before}; after {await traffic()}")
+            global last_trace
+            last_trace = trace.lines[:]
+
+
+@asynccontextmanager
+async def voice_link():
+    """The encrypted connection to the voice program on the computer, recognised by its certificate."""
+    address, code = options().get("voice_address"), options().get("voice_code") or ""
+    if not address or not code:
+        raise Failure("voice_not_set")
+    token, _, fingerprint = code.strip().partition(".")
+    try:
+        pinned = aiohttp.Fingerprint(bytes.fromhex(fingerprint))
+    except ValueError:
+        raise Failure("voice_code") from None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as http:
+        try:
+            async with asyncio.timeout(8):
+                ws = await http.ws_connect(f"https://{address}/call", ssl=pinned, heartbeat=10,
+                                           headers={"Authorization": f"Bearer {token}"})
+        except aiohttp.ServerFingerprintMismatch:
+            raise Failure("voice_code") from None
+        except aiohttp.WSServerHandshakeError as exc:
+            raise Failure({401: "voice_code", 409: "voice_busy"}.get(exc.status, "voice_not_ready")) from None
+        except (aiohttp.ClientError, OSError) as exc:
+            log(f"voice program: {type(exc).__name__}")
+            raise Failure("voice_unreachable") from None
+        try:
+            yield ws
+        finally:
+            await ws.close()
+
+
+class Pace:
+    """Keeps the sound on its way to the phone near real time.
+
+    The phone plays at a fixed speed. After a pause in the network, sound arrives in a burst that would stay queued and
+    delay every later answer, so quiet parts of the surplus are dropped. After running dry, a short silence is added as reserve.
+    """
+
+    RESERVE, QUIET_LIMIT, LIMIT, QUIET = 0.06, 0.3, 1.2, 60
+
+    def __init__(self):
+        self.until = 0.0
+        self.dropped = self.dry = 0
+
+    def feed(self, pcm: bytes, now: float) -> bytes:
+        if self.until < now:
+            self.dry += 1
+            self.until = now
+            pcm = bytes(int(self.RESERVE * RATE) * 2) + pcm
+        ahead = self.until - now
+        if ahead > self.LIMIT or ahead > self.QUIET_LIMIT and level(pcm) < self.QUIET:
+            self.dropped += 1
+            return b""
+        self.until += len(pcm) / 2 / RATE
+        return pcm
+
+
+async def assistant_call(number: str) -> dict:
+    """The voice program must be reachable before anybody's phone rings."""
+    async with voice_link() as voice, outgoing(number) as url:
+        await voice.send_json({"type": "answered", "direction": "outgoing", "number": number})
+        return await relay(url, voice)
+
+
+async def relay(url: str, voice) -> dict:
+    """Moves sound both ways until one side, the time limit, a lost link or the button ends the call."""
+    pace, start = Pace(), time.monotonic()
+    last = {"phone": start, "voice": start}
+    received = {"phone": 0, "voice": 0}
+
+    async def copy(name: str, source, send) -> None:
+        async for message in source:
+            if message.type != aiohttp.WSMsgType.BINARY:
+                continue
+            last[name] = time.monotonic()
+            received[name] += len(message.data)
+            await send(message.data)
+
+    async def to_phone(pcm: bytes) -> None:
+        if pcm := pace.feed(pcm, time.monotonic()):
+            await phone.send_bytes(pcm)
+
+    async def watch() -> str:
+        """Notices what the sockets do not report: a call that is over, or a side that went silent for good."""
+        while True:
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            if now - start > (options().get("max_call_minutes") or 15) * 60:
+                return "time_limit"
+            if now - last["phone"] > 5:
+                return "link_lost"
+            if now - last["voice"] > 20:
+                return "voice_lost"
+            if (await daemon_state() or {}).get("call", {}).get("state") == "idle":
+                return "call_ended"
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as http, \
+            http.ws_connect(url, headers=auth()) as phone:
+        tasks = {asyncio.create_task(copy("phone", phone, voice.send_bytes)): "call_ended",
+                 asyncio.create_task(copy("voice", voice, to_phone)): "voice_ended",
+                 asyncio.create_task(hang_up_now.wait()): "stopped", asyncio.create_task(watch()): ""}
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        ended = next(iter(done))
+        error = ended.exception()
+        if error:
+            log(f"call: {type(error).__name__}")
+        reason = tasks[ended] or ("failed" if error else ended.result())
+    return {"seconds": round(received["phone"] / 2 / RATE, 1), "ended_by": reason,
+            "refilled": pace.dry, "dropped": pace.dropped}
 
 
 async def measure(url: str) -> dict:
@@ -466,7 +606,8 @@ async def status(_: web.Request) -> web.Response:
     state = await daemon_state() or {}
     return web.json_response({"busy": busy.locked(), "name": visible_name, "phone": load().get("phone"),
                               "connection": state.get("connection", {}).get("state"),
-                              "call": state.get("call", {}).get("state"), "test": last_test, "log": log_lines[-60:]})
+                              "call": state.get("call", {}).get("state"), "test": last_test, "assistant": last_call,
+                              "voice": bool(options().get("voice_address")), "log": log_lines[-60:]})
 
 
 def action(work):
@@ -489,15 +630,41 @@ async def do_pair(_: dict):
     return await pair()
 
 
-async def do_test(body: dict):
-    global last_test
+def wanted_number(body: dict) -> str:
     number = re.sub(r"[ .\-]", "", str(body.get("number", "")))
     if not NUMBER.match(number) or not (number.startswith("+") or options().get("country")):
         raise Failure("bad_number")
+    return number
+
+
+async def do_test(body: dict):
+    global last_test
+    number = wanted_number(body)
+    hang_up_now.clear()
     last_test = {}
     last_test = await test_call(number)
     log(f"test call: {json.dumps(last_test)}")
     return last_test
+
+
+async def do_call(body: dict):
+    global last_call
+    number = wanted_number(body)
+    hang_up_now.clear()
+    last_call = {}
+    last_call = await assistant_call(number)
+    log(f"assistant call: {json.dumps(last_call)}")
+    return last_call
+
+
+async def do_voice_check(_: dict):
+    async with voice_link():
+        return True
+
+
+async def stop_call(_: web.Request) -> web.Response:
+    hang_up_now.set()
+    return web.json_response({"result": True})
 
 
 async def on_start(app: web.Application) -> None:
@@ -551,7 +718,9 @@ async def application() -> web.Application:
     app = web.Application(middlewares=[only_ingress])
     app.add_routes([web.get("/", page), web.get("/status", status), web.get("/trace", trace_page),
                     web.post("/check", action(do_checks)),
-                    web.post("/pair", action(do_pair)), web.post("/test", action(do_test))])
+                    web.post("/pair", action(do_pair)), web.post("/test", action(do_test)),
+                    web.post("/voice", action(do_voice_check)), web.post("/call", action(do_call)),
+                    web.post("/hangup", stop_call)])
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     return app

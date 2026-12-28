@@ -33,18 +33,28 @@ Support depends on the adapter and the phone. The panel's checks tell you what w
 | `adapter` | Bluetooth adapter, `hci0` by default |
 | `country` | Two-letter country, needed only for numbers without a country prefix |
 | `sim_number` | Number of the paired SIM, so that it does not call itself |
+| `voice_address`, `voice_code` | Voice program to use for assistant calls, see below |
+| `max_call_minutes` | Longest assistant call, 15 by default |
 
 ## Voice assistant (preview)
 
-[`voice`](voice) runs on a computer, not on the Home Assistant device. It connects a
-conversation to OpenAI GPT-Live and keeps a recording, a transcript and a summary of it.
-It is not connected to the phone yet; for now you can talk to it through the computer's microphone.
+[`voice`](voice) runs on a computer, not on the Home Assistant device. It connects a phone call
+to OpenAI GPT-Live and keeps a recording, a transcript and a summary of it. For now the assistant
+only makes calls that you start in the panel; it does not answer incoming calls.
 
 1. Install [uv](https://docs.astral.sh/uv/) and run `uv sync` in the `voice` folder.
 2. Put your OpenAI API key in `~/.config/phone-voice/openai.key` and run `chmod 600` on that file.
 3. Optional: copy `config.example.toml` to `~/.config/phone-voice/config.toml` and change it.
-4. Put on headphones, so that the assistant does not hear itself, and run
+4. Try it without a phone: put on headphones, so that the assistant does not hear itself, and run
    `uv run python -m phone_voice mic`. Ctrl+C ends the conversation.
+5. Run `uv run python -m phone_voice serve` and leave it running. The app connects to it, on port 8797.
+   The computer's firewall must accept that connection.
+6. In the app's configuration set `voice_address` to the computer's address and port, such as
+   `192.0.2.10:8797`, and `voice_code` to what `uv run python -m phone_voice code` prints.
+   Restart the app, then press "Check the voice program" in the panel.
+
+Before it dials, the app checks that the voice program answers. It hangs up by itself when either side
+goes away, when the sound stops, or after `max_call_minutes` (15 if empty).
 
 Each conversation gets its own folder in `~/call-records`: `recording.wav` (caller on the left,
 assistant on the right), `transcript.txt`, `summary.md` and `call.json`. Sound and text are sent
@@ -56,6 +66,8 @@ to OpenAI, with storage on their side turned off in each request. OpenAI bills y
   because Bluetooth call audio is not available to an isolated container.
 - The panel accepts connections only from Home Assistant, which handles sign-in.
   The phone service listens only on the loopback address, with a random token.
+- The link to the voice program is encrypted. The app accepts only the certificate named in the link code, and the
+  voice program accepts only the app that knows the code's secret part. The number that was called is stored in `call.json`.
 - The test call says a short message, plays your voice back once and keeps no sound. Incoming calls are not answered.
 - Laws on automated calls and on recording differ by country. You are responsible
   for telling the other person when it is required.

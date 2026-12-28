@@ -151,6 +151,111 @@ class Panel(unittest.IsolatedAsyncioTestCase):
         await runner.cleanup()
         self.assertEqual(str(raised.exception), "link_lost")
 
+    def test_pace_adds_a_reserve_and_drops_only_quiet_surplus(self):
+        pace, loud, quiet = app.Pace(), app.tone(0.02), bytes(app.FRAME)
+        self.assertEqual(len(pace.feed(loud, 100.0)), app.FRAME + 960)
+        for n in range(1, 50):
+            self.assertEqual(pace.feed(loud, 100.0 + n * 0.02), loud)
+        self.assertAlmostEqual(pace.until - 101.0, 0.06, delta=0.03)
+        burst = [pace.feed(quiet, 101.0) for _ in range(50)]
+        self.assertGreater(burst.count(b""), 30)
+        self.assertEqual(pace.feed(loud, 101.0), loud)
+        self.assertLess(pace.until - 101.0, 0.4)
+        for _ in range(100):
+            pace.feed(loud, 101.0)
+        self.assertLess(pace.until - 101.0, 1.25)
+
+    async def relayed(self, voice_side, phone_frames=60, call_state="active"):
+        """Runs relay() between a stand-in phone daemon and the given voice program."""
+        played = bytearray()
+
+        async def phone(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+
+            async def speak():
+                for _ in range(phone_frames):
+                    await ws.send_bytes(app.tone(0.02))
+                    await asyncio.sleep(0.02)
+                await ws.close()
+            speaking = asyncio.create_task(speak())
+            async for message in ws:
+                played.extend(message.data)
+            speaking.cancel()
+            return ws
+
+        async def state(_):
+            return web.json_response({"call": {"state": call_state}})
+        runner, port = await serve([web.get("/audio", phone), web.get("/voice", voice_side), web.get("/v1/state", state)])
+        app.daemon_url = f"http://127.0.0.1:{port}"
+        app.hang_up_now = asyncio.Event()
+        try:
+            async with aiohttp.ClientSession() as http, http.ws_connect(f"http://127.0.0.1:{port}/voice") as voice:
+                return await app.relay(f"http://127.0.0.1:{port}/audio", voice), bytes(played)
+        finally:
+            await runner.cleanup()
+
+    @staticmethod
+    async def echo(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for message in ws:
+            await ws.send_bytes(message.data)
+        return ws
+
+    async def test_relay_until_the_caller_hangs_up(self):
+        result, played = await self.relayed(self.echo)
+        self.assertEqual((result["ended_by"], result["seconds"]), ("call_ended", 1.2))
+        self.assertGreater(len(played), 50 * app.FRAME)
+
+    async def test_relay_ends_when_the_voice_program_goes_away(self):
+        async def leaves(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.receive()
+            await ws.close()
+            return ws
+        result, _ = await self.relayed(leaves, phone_frames=500)
+        self.assertEqual(result["ended_by"], "voice_ended")
+
+    async def test_relay_ends_when_the_daemon_says_the_call_is_over(self):
+        result, _ = await self.relayed(self.echo, phone_frames=500, call_state="idle")
+        self.assertEqual(result["ended_by"], "call_ended")
+
+    async def test_relay_stops_on_the_button_and_the_time_limit(self):
+        asyncio.get_running_loop().call_later(0.5, lambda: app.hang_up_now.set())
+        result, _ = await self.relayed(self.echo, phone_frames=500)
+        self.assertEqual(result["ended_by"], "stopped")
+        app.OPTIONS.write_text(json.dumps({"max_call_minutes": 0.01}))
+        result, _ = await self.relayed(self.echo, phone_frames=500)
+        self.assertEqual(result["ended_by"], "time_limit")
+
+    async def test_nobody_is_called_without_the_voice_program(self):
+        app.save(phone="AA:BB:CC:DD:EE:FF")
+        code = "t." + "0" * 64
+        for wanted, setting in (("voice_not_set", {}), ("voice_code", {"voice_address": "127.0.0.1:1", "voice_code": "bad"}),
+                                ("voice_unreachable", {"voice_address": f"127.0.0.1:{app.free_port()}", "voice_code": code})):
+            app.OPTIONS.write_text(json.dumps(setting))
+            with self.assertRaises(app.Failure) as raised:
+                await app.assistant_call("+40700000000")
+            self.assertEqual(str(raised.exception), wanted)
+
+    async def test_an_unfinished_hang_up_restarts_the_daemon(self):
+        restarted = []
+
+        async def never(*_, **__):
+            raise RuntimeError("no answer")
+
+        async def restart():
+            restarted.append(True)
+        original = app.tool, app.start_daemon
+        app.tool, app.start_daemon = never, restart
+        try:
+            await app.hang_up(None)
+        finally:
+            app.tool, app.start_daemon = original
+        self.assertEqual(restarted, [True])
+
     def test_trace_keeps_names_only(self):
         trace = app.Trace()
         for line in ("> HCI Event: Hardware Error (0x10) plen 1            #7 [hci0] 12:00:05.225101", "        Code: 0x00",

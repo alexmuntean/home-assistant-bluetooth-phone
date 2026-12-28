@@ -287,6 +287,15 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("still waiting", sent[0])
 
     async def test_a_call_started_on_this_computer(self):
+        program, results = self.root / "result.py", self.root / "results.txt"
+        program.write_text(f"import sys\nopen({str(results)!r}, 'a').write(sys.stdin.read() + '\\n')\n")
+
+        async def outcome(count):
+            async with asyncio.timeout(5):
+                while not results.exists() or len(results.read_text().splitlines()) < count:
+                    await asyncio.sleep(0.05)
+            return json.loads(results.read_text().splitlines()[-1])
+
         async def work(connect):
             async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.root / "server" / "control.sock"))) as local:
                 async def start(**body):
@@ -313,13 +322,25 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
                             async with local.get(f"http://voice/calls/{job['id']}") as response:
                                 job = await response.json()
                     self.assertEqual(job["summary"], "Ana called.\n")
-                    starting = asyncio.create_task(start(number="+40700000000"))
+                    result = await outcome(1)
+                    self.assertEqual((result["state"], result["reference"], result["summary"]), ("finished", "team 7", "Ana called.\n"))
+                    self.assertTrue((Path(result["folder"]) / "recording.wav").exists())
+                    starting = asyncio.create_task(start(number="+40700000000", reference="team 7"))
+                    dial = await app.receive_json()
+                    await app.send_json({"type": "dialing", "id": dial["id"]})
+                    await starting
+                    await app.send_json({"type": "finished", "id": dial["id"], "error": "no_answer"})
+                    result = await outcome(2)
+                    self.assertEqual((result["state"], result["error"]), ("failed", "no_answer"))
+                    starting = asyncio.create_task(start(number="+40700000000", reference="team 7"))
                     dial = await app.receive_json()
                     await app.send_json({"type": "finished", "id": dial["id"], "error": "busy"})
                     status, job = await starting
                     self.assertEqual((status, job["state"], job["error"]), (502, "failed", "busy"))
+                    await asyncio.sleep(0.5)
+                    self.assertEqual(len(results.read_text().splitlines()), 2)
         async with FakeOpenAI() as server:
-            await self.serving(work, server)
+            await self.serving(work, server, more=f'[result]\ncommand = ["{sys.executable}", "{program}"]\n')
         self.assertIn("Say hello.", server.received[0]["session"]["instructions"])
 
     async def test_silence_does_not_pile_up_behind_speech(self):
@@ -330,7 +351,7 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
             session.enqueue(bytes(8000))
             self.assertEqual(len(session.queue), 4 * len(TONE))
 
-    async def serving(self, work, server, key="secret-key"):
+    async def serving(self, work, server, key="secret-key", more=""):
         """Runs `work(connect, folder)` against the real server; connect() opens the app's side of a call."""
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -339,7 +360,7 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         (self.root / "key").chmod(0o600)
         path = self.root / "c.toml"
         path.write_text(f'records = "{self.root}/records"\nkey_file = "{self.root}/key"\n'
-                        f'[server]\nhost = "127.0.0.1"\nport = {port}\nfolder = "{self.root}/server"\n')
+                        f'[server]\nhost = "127.0.0.1"\nport = {port}\nfolder = "{self.root}/server"\n' + more)
         stop = asyncio.Event()
         running = asyncio.create_task(serve(path, stop, self.logged.append, **server.urls))
         while not any("waiting" in line for line in self.logged):

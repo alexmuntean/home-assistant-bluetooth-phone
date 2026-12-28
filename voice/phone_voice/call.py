@@ -27,7 +27,7 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
 
         async def ask(fragments: list[dict], asked: list[str]):
             question = await questions.compose(http, key, config["questions"]["model"], transcript(fragments), asked, **responses)
-            return question, lambda: questions.ask(config["questions"]["command"], config["questions"]["wait_seconds"],
+            return question, lambda: questions.run(config["questions"]["command"], config["questions"]["wait_seconds"],
                                                    {"question": question, "reference": reference}, log)
 
         live = Live(http, key, config, log, task=task, ask=ask if reference and config["questions"]["command"] else None,

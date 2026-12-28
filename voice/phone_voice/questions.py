@@ -1,4 +1,4 @@
-"""Passes a question from the call to people, through a program of the user's choice."""
+"""Questions from the call, and the user's own programs that pass them to people."""
 
 import asyncio
 import json
@@ -20,15 +20,15 @@ async def compose(http, key: str, model: str, transcript: str, asked: list[str],
     return "" if text.strip(" .").upper() == "NONE" else " ".join(text.split())[:400]
 
 
-async def ask(command: list[str], wait_seconds: float, question: dict, log) -> str:
-    """The program gets the question as JSON on its input and prints the answer; it is stopped when the call ends."""
+async def run(command: list[str], wait_seconds: float, data: dict, log) -> str:
+    """The program gets the data as JSON on its input. Returns what it prints; it is stopped after the time or when cancelled."""
     process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                                    stderr=asyncio.subprocess.DEVNULL)
     try:
         async with asyncio.timeout(wait_seconds):
-            answer, _ = await process.communicate(json.dumps(question, ensure_ascii=False).encode())
+            answer, _ = await process.communicate(json.dumps(data, ensure_ascii=False).encode())
         if process.returncode:
-            log(f"the question program failed with code {process.returncode}")
+            log(f"{command[0]} failed with code {process.returncode}")
             return ""
         return " ".join(answer.decode(errors="replace").split())[:1200]
     except TimeoutError:

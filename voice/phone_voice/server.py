@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from . import config as settings
+from . import questions
 from .audio import FRAME
 from .call import announcement, run_call
 from .lines import LineError
@@ -107,6 +108,7 @@ class Server:
         self.phone: web.WebSocketResponse | None = None
         self.jobs: dict[str, dict] = {}
         self.replies: dict[str, asyncio.Future] = {}
+        self.results: set[asyncio.Task] = set()
 
     def check(self, request: web.Request) -> None:
         sent = request.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -126,8 +128,10 @@ class Server:
             async for message in ws:
                 event = json.loads(message.data) if message.type == aiohttp.WSMsgType.TEXT else {}
                 job = self.jobs.get(str(event.get("id")))
+                if job and event.get("type") == "dialing" and job["state"] == "asked":
+                    job["state"] = "dialing"
                 if job and event.get("type") == "finished" and job["state"] in ("asked", "dialing"):
-                    job.update(state="failed", error=str(event.get("error") or "failed")[:60])
+                    self.finish(job, state="failed", error=str(event.get("error") or "failed")[:60])
                 if job and (reply := self.replies.pop(job["id"], None)) and not reply.done():
                     reply.set_result(None)
         except (ValueError, AttributeError):
@@ -138,8 +142,23 @@ class Server:
                 self.log("the phone app is not connected")
                 for job in self.jobs.values():
                     if job["state"] in ("asked", "dialing"):
-                        job.update(state="failed", error="phone_app_not_connected")
+                        self.finish(job, state="failed", error="phone_app_not_connected")
         return ws
+
+    def finish(self, job: dict, **changes) -> None:
+        """Tells the user's program how the call went, unless whoever started it was told at once that it could not be made."""
+        started = job.get("state") in ("dialing", "talking")
+        job.update(changes)
+        if started and job.get("reference"):
+            self.results.add(task := asyncio.create_task(self.send_result(dict(job))))
+            task.add_done_callback(self.results.discard)
+
+    async def send_result(self, job: dict) -> None:
+        try:
+            if command := settings.load(self.config_path)["result"]["command"]:
+                await questions.run(command, RESULT_SECONDS, job, self.log)
+        except (settings.ConfigError, ValueError, OSError) as exc:
+            self.log(f"result of the call: {exc}")
 
     async def hang_up_control(self) -> None:
         if self.phone:
@@ -166,11 +185,9 @@ class Server:
             await self.phone.send_json({"type": "dial", "id": job["id"], "number": number})
             await asyncio.wait_for(reply, 10)
         except (TimeoutError, ConnectionError, aiohttp.ClientError):
-            job.update(state="failed", error="phone_app_not_connected")
+            self.finish(job, state="failed", error="phone_app_not_connected")
         finally:
             self.replies.pop(job["id"], None)
-        if job["state"] == "asked":
-            job["state"] = "dialing"
         return web.json_response(self.public(job), status=502 if job["state"] == "failed" else 200)
 
     async def report(self, request: web.Request) -> web.Response:
@@ -226,18 +243,19 @@ class Server:
             folder = await run_call(line, about["direction"], config, key, self.stop, self.log, about=about,
                                     ended=ws.close, task=job.get("task", ""), reference=job.get("reference", ""), **self.urls)
             self.log(f"saved in {folder}")
-            summary = folder / "summary.md"
-            job.update(state="finished", folder=str(folder), summary=summary.read_text() if summary.exists() else "",
-                       questions=json.loads((folder / "call.json").read_text())["questions"])
+            summary, details = folder / "summary.md", json.loads((folder / "call.json").read_text())
+            self.finish(job, state="finished", folder=str(folder), summary=summary.read_text() if summary.exists() else "",
+                       questions=details["questions"], seconds=details["seconds"])
         except (LiveError, LineError, OSError) as exc:
             self.log(f"error: {exc}")
-            job.update(state="failed", error="voice_failed")
+            self.finish(job, state="failed", error="voice_failed")
         finally:
             receiving.cancel()
             await asyncio.gather(receiving, return_exceptions=True)
 
 
 JOBS = 50
+RESULT_SECONDS = 120
 
 
 async def serve(config_path: Path, stop: asyncio.Event, log, **urls) -> None:
@@ -263,3 +281,4 @@ async def serve(config_path: Path, stop: asyncio.Event, log, **urls) -> None:
         await server.hang_up_control()
         await local_runner.cleanup()
         await runner.cleanup()
+        await asyncio.gather(*server.results)

@@ -14,6 +14,8 @@ URL = "wss://api.openai.com/v1/live/sessions"
 START_SECONDS = 10
 CLOSE_SECONDS = 5
 GREETING_SECONDS = 5
+# With wait_for_answer: how long somebody may stay silent after the announcement before the assistant goes on.
+REPLY_SECONDS = 4
 # Time to bring the phone to the ear before a recorded announcement starts.
 PICK_UP_SILENCE = bytes(audio.RATE)
 # The greeting is asked for this long before the end of the announcement and waits behind it. Until then the session
@@ -33,12 +35,18 @@ class LiveError(Exception):
     pass
 
 
-def session_config(config: dict, task: str = "", can_ask: bool = False) -> dict:
+def session_config(config: dict, task: str = "", can_ask: bool = False, language: str = "") -> dict:
     voice, goodbye = config["voice"], config["ending"]["goodbye"]
     instructions = config["persona"]["instructions"].strip()
     if goodbye:
-        instructions += (f'\nWhen the conversation is over, or the caller says goodbye or asks you to hang up, end your last sentence with '
-                         f'"{goodbye[0]}". The call then ends by itself. Never use that word before the end.')
+        words = f'"{goodbye[0]}"'
+        if len(goodbye) > 1:
+            words = (f"the goodbye of this list that belongs to the language you are speaking: {', '.join(json.dumps(w, ensure_ascii=False) for w in goodbye)}. "
+                     f"If that language is not there, add {words}")
+        instructions += (f"\nWhen the conversation is over, or the caller says goodbye or asks you to hang up, end your last sentence with "
+                         f"{words}. The call then ends by itself. Never use those words before the end.")
+    if language:
+        instructions += f"\nStart the call in the language with the ISO code {language}. Change to another one as soon as the other person speaks it."
     if task:
         instructions += f"\nYou are the one who called. Why you are calling: {task}"
     if can_ask:
@@ -60,13 +68,17 @@ def session_config(config: dict, task: str = "", can_ask: bool = False) -> dict:
 
 class Live:
     def __init__(self, http: aiohttp.ClientSession, key: str, config: dict, log, url: str = URL, task: str = "", ask=None,
-                 announcement: bytes = b""):
+                 announcement: bytes = b"", language: str = ""):
         """`ask` gets the text of the call and the questions asked before, and returns a question and a way to wait for its answer."""
         self.http, self.key, self.config, self.log, self.url, self.task, self.ask = http, key, config, log, url, task, ask
         self.questions: list[dict] = []
         self.waiting = 0
         self.announcement = bytearray(PICK_UP_SILENCE + announcement if announcement else b"")
         self.announced = asyncio.Event()
+        self.language, self.heard = language, False
+        # A question in the announcement: nothing may be said before its end, and then the other person is next.
+        self.wait_for_answer = bool(announcement) and config["persona"]["wait_for_answer"]
+        self.lead = 0 if self.wait_for_answer else GREETING_LEAD
         self.silent_ms = 0
         self.ready, self.error, self.ws = False, None, None
         self.tasks: list[asyncio.Task] = []
@@ -108,7 +120,7 @@ class Live:
         except aiohttp.ClientError as exc:
             raise LiveError(f"cannot reach OpenAI: {type(exc).__name__}") from None
         try:
-            await self.send("session.start", session=session_config(self.config, self.task, bool(self.ask)))
+            await self.send("session.start", session=session_config(self.config, self.task, bool(self.ask), self.language))
             async with asyncio.timeout(START_SECONDS):
                 while (event := await self.receive())["type"] != "session.started":
                     if event["type"] == "error":
@@ -141,6 +153,16 @@ class Live:
         if not greeting:
             return
         await self.announced.wait()
+        if self.wait_for_answer:
+            await self.send("session.instructions.append", delegation_id=None,
+                            content="The call has just been answered and a recording of your voice has said hello and asked whether they can hear you. Stay silent "
+                                    f"until they answer. Then say this, {then}: {greeting}\nDo not say hello again and do not ask again whether they can hear you.")
+            await asyncio.sleep(REPLY_SECONDS)
+            if self.heard and not self.spoke:
+                await asyncio.sleep(GREETING_SECONDS)
+            if not self.spoke:
+                await self.send("session.commentary.append", delegation_id=None, content=greeting)
+            return
         await self.send("session.instructions.append", delegation_id=None,
                         content=f"The call has just been answered. Say this now, {then}: {greeting}\n"
                                 "People need a few seconds to answer. After this greeting stay silent until they speak; you will be told if "
@@ -215,7 +237,7 @@ class Live:
             return
         now = time.monotonic()
         if caller:
-            self.caller_at, self.asked = now, False
+            self.caller_at, self.asked, self.heard = now, False, True
             if event["start_ms"] >= self.said_until_ms:
                 self.after_goodbye_at = now
         else:
@@ -271,7 +293,7 @@ class Live:
             frame = bytes(self.announcement[:audio.FRAME])
             del self.announcement[:audio.FRAME]
             self.assistant_at = time.monotonic()
-            if len(self.announcement) <= GREETING_LEAD:
+            if len(self.announcement) <= self.lead:
                 self.announced.set()
             return frame.ljust(audio.FRAME, b"\0")
         frame = bytes(self.queue[:audio.FRAME])

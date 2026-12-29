@@ -70,7 +70,7 @@ curl --unix-socket ~/.config/phone-voice/server/control.sock http://voice/calls 
 ```
 
 With `"profile": "name"`, the settings in `~/.config/phone-voice/profiles/name.toml` replace those in `config.toml` for that call,
-so that one phone can speak for several companies.
+so that one phone can speak for several companies. `"language": "it"`, an ISO code, tells the assistant in which language to start.
 
 `GET /calls/<id>` returns the state, and after the call its summary. With a `reference`, the assistant can ask for help in the middle of
 the call: the program in `[questions]` gets `{"question", "reference"}` as JSON on its input, passes the question to a person or another
@@ -80,7 +80,7 @@ untrusted: it is written from what a stranger said on the phone.
 
 The assistant ends the call after a goodbye, or when nobody speaks for a long time; see `[ending]` in the settings file.
 
-Each conversation gets its own folder in `~/call-records`: `recording.wav` (caller on the left,
+Each conversation gets its own folder in `~/call-records`: `recording.wav` (not with `record_sound = false`; caller on the left,
 assistant on the right), `transcript.txt`, `summary.md` and `call.json`. Sound and text are sent
 to OpenAI, with storage on their side turned off in each request. OpenAI bills your key.
 

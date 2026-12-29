@@ -17,7 +17,7 @@ from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from phone_voice import audio, config, live, record  # noqa: E402
-from phone_voice.call import run_call  # noqa: E402
+from phone_voice.call import announcement, run_call  # noqa: E402
 from phone_voice.lines import WavFile  # noqa: E402
 from phone_voice.server import identity, serve  # noqa: E402
 
@@ -191,6 +191,24 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(details["seconds"], 4)
         self.assertIn('"goodbye"', server.received[0]["session"]["instructions"])
 
+    async def test_a_goodbye_for_each_language(self):
+        self.config["ending"]["goodbye"] = ["goodbye", "arrivederci"]
+        text = live.session_config(self.config)["instructions"]
+        self.assertIn('language you are speaking: "goodbye", "arrivederci"', text)
+        self.assertIn('is not there, add "goodbye"', text)
+        async with aiohttp.ClientSession() as http:
+            session = live.Live(http, "k", self.config, print)
+            session.said = "Grazie mille, arrivederci!"
+            self.assertTrue(session.said_goodbye())
+
+    async def test_a_call_without_a_recording(self):
+        self.config["record_sound"] = False
+        async with FakeOpenAI() as server:
+            folder = await self.call(server, self.caller(2))
+        self.assertFalse((folder / "recording.wav").exists())
+        self.assertGreater(json.loads((folder / "call.json").read_text())["seconds"], 1)
+        self.assertIn("Ana", (folder / "transcript.txt").read_text())
+
     async def test_a_silent_call_is_asked_once_and_then_ended(self):
         self.config["ending"]["silence_seconds"] = 0.7
         async with FakeOpenAI() as server:
@@ -282,6 +300,34 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(live.LiveError, "invalid_model"):
                     await self.call(server, self.caller(3))
         self.assertEqual(len(list((self.root / "records").iterdir())), 2)
+
+    async def test_an_opening_question_in_the_language_of_the_call(self):
+        with wave.open(str(self.root / "hello-it.wav"), "wb") as wav:
+            wav.setparams((1, 2, audio.RATE, 0, "NONE", ""))
+            wav.writeframes(audio.to_bytes(array("h", [3000] * audio.RATE)))
+        self.config["persona"] |= {"announcement": str(self.root / "hello-{language}.wav"), "wait_for_answer": True, "outgoing_greeting": "It is Daniela."}
+        self.assertEqual([len(announcement(self.config, code)) for code in ("it", "sv", "")], [audio.RATE * 2, 0, 0])
+        for code, waits in (("it", True), ("sv", False)):
+            async with FakeOpenAI() as server:
+                await run_call(self.caller(3), "file", self.config, "k", asyncio.Event(), self.logged.append, task="Ask the price.", language=code, **server.urls)
+            self.assertIn(f"ISO code {code}", server.received[0]["session"]["instructions"])
+            told = next(e["content"] for e in server.received if e["type"] == "session.instructions.append")
+            self.assertEqual("Stay silent until they answer" in told, waits)
+            self.assertIn("It is Daniela.", told)
+
+    async def test_nobody_answers_the_opening_question(self):
+        async with aiohttp.ClientSession() as http:
+            self.config["persona"]["wait_for_answer"] = True
+            for spoke, sent in ((False, ["session.instructions.append", "session.commentary.append"]), (True, ["session.instructions.append"])):
+                session, types = live.Live(http, "k", self.config, print, announcement=b"\0" * 320), []
+
+                async def send(type_, **fields):
+                    types.append(type_)
+                session.send, session.spoke = send, spoke
+                session.announced.set()
+                with patch.multiple(live, REPLY_SECONDS=0.01, GREETING_SECONDS=0.01):
+                    await session.greet()
+                self.assertEqual(types, sent)
 
     async def test_a_missing_announcement_stops_the_call(self):
         self.config["persona"]["announcement"] = str(self.root / "missing.wav")

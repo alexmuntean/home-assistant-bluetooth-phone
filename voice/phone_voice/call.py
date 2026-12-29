@@ -9,19 +9,23 @@ from .live import Live, LiveError, summarize
 from .record import Recorder, transcript
 
 
-def announcement(config: dict) -> bytes:
+def announcement(config: dict, language: str = "") -> bytes:
+    """With {language} in its path there is one file per language, and a language without a file has no announcement."""
     path = config["persona"]["announcement"]
+    if "{language}" in path:
+        file = Path(path.replace("{language}", language)).expanduser()
+        return read_wav(file) if language and file.exists() else b""
     return read_wav(Path(path).expanduser()) if path else b""
 
 
 async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Event, log, about: dict | None = None,
-                   ended=None, task: str = "", reference: str = "", **urls) -> Path:
+                   ended=None, task: str = "", reference: str = "", language: str = "", **urls) -> Path:
     """Connects a line to GPT-Live until either side ends, then stores what was said. Returns the call's folder.
 
     `about` goes into call.json; `ended` is awaited as soon as the conversation is over, before the summary.
     `task` tells the assistant why it calls; with a `reference`, it can put questions to people through the user's program.
     """
-    recorded = announcement(config)
+    recorded = announcement(config, language)
     async with aiohttp.ClientSession() as http:
         responses = {"url": urls["summary"]} if "summary" in urls else {}
 
@@ -30,12 +34,12 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
             return question, lambda: questions.run(config["questions"]["command"], config["questions"]["wait_seconds"],
                                                    {"question": question, "reference": reference}, log)
 
-        live = Live(http, key, config, log, task=task, ask=ask if reference and config["questions"]["command"] else None,
+        live = Live(http, key, config, log, task=task, language=language, ask=ask if reference and config["questions"]["command"] else None,
                     announcement=recorded,
                     **({"url": urls["live"]} if "live" in urls else {}))
         log("started")
         async with live:
-            recorder = Recorder(Path(config["records"]).expanduser(), source)
+            recorder = Recorder(Path(config["records"]).expanduser(), source, config["record_sound"])
             try:
                 async with line:
                     ended_by = await converse(line, live, recorder, stop, config["max_minutes"] * 60)

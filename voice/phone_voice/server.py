@@ -168,13 +168,13 @@ class Server:
         try:
             body = await request.json()
             number, task, reference = (str(body.get(name) or "").strip() for name in ("number", "task", "reference"))
-            profile = str(body.get("profile") or "").strip()
+            profile, language = (str(body.get(name) or "").strip() for name in ("profile", "language"))
         except (ValueError, AttributeError):
             return web.json_response({"error": "bad_request"}, status=400)
-        if not re.fullmatch(r"\+?\d{6,15}", number) or len(task) > 2000 or len(reference) > 200:
+        if not re.fullmatch(r"\+?\d{6,15}", number) or len(task) > 2000 or len(reference) > 200 or not re.fullmatch(r"([a-z]{2,3})?", language):
             return web.json_response({"error": "bad_request"}, status=400)
         try:
-            announcement(settings.load(self.config_path, profile))
+            announcement(settings.load(self.config_path, profile), language)
         except settings.ConfigError as exc:
             return web.json_response({"error": "unknown_profile" if "profile" in str(exc) else "bad_settings"}, status=400)
         except (LineError, ValueError, OSError) as exc:
@@ -185,7 +185,7 @@ class Server:
         if self.line_in_use or any(job["state"] in ("asked", "dialing", "talking") for job in self.jobs.values()):
             return web.json_response({"error": "busy"}, status=409)
         job = {"id": secrets.token_hex(8), "state": "asked", "error": "", "number": number, "task": task, "reference": reference,
-               "profile": profile}
+               "profile": profile, "language": language}
         self.jobs[job["id"]] = job
         while len(self.jobs) > JOBS:
             del self.jobs[next(iter(self.jobs))]
@@ -252,7 +252,8 @@ class Server:
         try:
             self.log(f"{about['direction']} call")
             folder = await run_call(line, about["direction"], config, key, self.stop, self.log, about=about,
-                                    ended=ws.close, task=job.get("task", ""), reference=job.get("reference", ""), **self.urls)
+                                    ended=ws.close, task=job.get("task", ""), reference=job.get("reference", ""),
+                                    language=job.get("language", ""), **self.urls)
             self.log(f"saved in {folder}")
             summary, details = folder / "summary.md", json.loads((folder / "call.json").read_text())
             self.finish(job, state="finished", folder=str(folder), summary=summary.read_text() if summary.exists() else "",

@@ -1,4 +1,4 @@
-"""One private folder per call: recording.wav (left caller, right assistant), transcript.txt, summary.md, call.json."""
+"""One private folder per call: recording.wav (left caller, right assistant; not with record_sound = false), transcript.txt, summary.md, call.json."""
 
 import json
 import os
@@ -13,7 +13,7 @@ PAUSE_MS = 1000
 
 
 class Recorder:
-    def __init__(self, root: Path, source: str):
+    def __init__(self, root: Path, source: str, sound: bool = True):
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         started = time.localtime()
         name = f"{time.strftime('%Y-%m-%d %H-%M-%S', started)} {source}"
@@ -21,8 +21,9 @@ class Recorder:
                            if not (folder := root / (name if n == 1 else f"{name} {n}")).exists())
         self.folder.mkdir(mode=0o700)
         self.started, self.pending, self.frames = started, bytearray(), 0
-        self.wav = wave.open(self._open("recording.wav"), "wb")
-        self.wav.setparams((2, 2, audio.RATE, 0, "NONE", ""))
+        self.wav = wave.open(self._open("recording.wav"), "wb") if sound else None
+        if self.wav:
+            self.wav.setparams((2, 2, audio.RATE, 0, "NONE", ""))
 
     def _open(self, name: str):
         return os.fdopen(os.open(self.folder / name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600), "wb")
@@ -32,8 +33,10 @@ class Recorder:
             file.write(text.rstrip().encode() + b"\n")
 
     def add(self, caller: bytes, assistant: bytes) -> None:
-        self.pending += audio.stereo(caller, assistant)
         self.frames += 1
+        if not self.wav:
+            return
+        self.pending += audio.stereo(caller, assistant)
         if self.frames % 50 == 0:
             self.flush()
 
@@ -52,6 +55,8 @@ class Recorder:
         shutil.rmtree(self.folder)
 
     def close(self) -> None:
+        if not self.wav:
+            return
         self.flush()
         file = self.wav._file
         self.wav.close()

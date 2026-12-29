@@ -2,6 +2,7 @@
 records = "~/call-records"
 key_file = "~/.config/phone-voice/openai.key"
 max_minutes = 10
+record_sound = true         # false: only the transcript and the summary are kept, no recording.wav
 
 [server]                    # for calls from the Bluetooth Phone app
 host = "0.0.0.0"
@@ -9,7 +10,7 @@ port = 8797
 folder = "~/.config/phone-voice/server"
 
 [ending]
-goodbye = ["goodbye"]       # the assistant ends the call after saying one of these; [] turns this off
+goodbye = ["goodbye"]       # the assistant ends the call after saying one of these, for example one per language; [] turns this off
 silence_seconds = 30        # then she asks whether the caller is still there, and after as long again hangs up; 0: never
 
 [voice]
@@ -23,6 +24,8 @@ You are a friendly phone assistant. Speak in short sentences and ask one questio
 Never invent facts. When you do not know something, offer to take a message.
 """
 announcement = ""           # WAV file (8 kHz, mono, 16-bit) played before the greeting, for example that the call is recorded
+                            # with {language} in the path there is one file per language, chosen by the language of the call
+wait_for_answer = false     # true: the announcement asks something ("Hello? Can you hear me?"); she greets after the answer
 greeting = "Hello! I am an AI assistant and this call is recorded. How can I help you?"
 outgoing_greeting = "Hello! I am an AI assistant and this call is recorded."   # for calls with a task; then she says why she calls
 unavailable = "You cannot look anything up during this call. Say so briefly and offer to take a message."

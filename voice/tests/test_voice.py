@@ -99,6 +99,7 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.directory.name)
         self.config = config.load(config.EXAMPLE)
         self.config["records"] = str(self.root / "records")
+        self.config["voice"]["interrupt_ms"] = 0  # these callers speak from the first second
         self.logged = []
 
     def tearDown(self):
@@ -215,6 +216,33 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
             folder = await self.call(server, self.caller(20))
         self.assertEqual(json.loads((folder / "call.json").read_text())["ended_by"], "silence")
         self.assertEqual(sum("still there" in e.get("content", "") for e in server.received), 1)
+
+    async def test_she_stops_when_somebody_speaks_into_her_words(self):
+        self.config["voice"]["interrupt_ms"] = 300
+        speech, quiet = audio.to_bytes(array("h", [2000, -2000] * 80)), audio.SILENCE
+        async with aiohttp.ClientSession() as http:
+            session, sent = live.Live(http, "k", self.config, print), []
+
+            async def send(type_, **fields):
+                sent.append(type_)
+            session.send = send
+
+            async def play(caller, frames, output=speech):
+                heard = 0
+                for _ in range(frames):
+                    session.enqueue(output)
+                    heard += audio.audible(await session.exchange(caller))
+                return heard
+            self.assertEqual(await play(quiet, 20), 20)
+            self.assertEqual(await play(speech, 10), 10, "a short yes does not stop her")
+            await play(quiet, 30)
+            self.assertLess(await play(speech, 40), 17)
+            self.assertEqual((session.interruptions, sent.count("session.instructions.append")), (1, 1))
+            self.assertEqual(await play(quiet, 10), 0, "the rest of the old sentence is not played")
+            await play(quiet, 25, quiet)
+            self.assertEqual(await play(quiet, 5), 5, "the answer is played")
+            self.config["voice"]["interrupt_ms"] = 0
+            self.assertEqual(await play(speech, 40), 40)
 
     async def test_only_a_final_goodbye_counts(self):
         async with aiohttp.ClientSession() as http:
@@ -430,6 +458,7 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         (self.root / "key").chmod(0o600)
         path = self.root / "c.toml"
         path.write_text(f'records = "{self.root}/records"\nkey_file = "{self.root}/key"\n'
+                        '[voice]\ninterrupt_ms = 0\n'
                         f'[server]\nhost = "127.0.0.1"\nport = {port}\nfolder = "{self.root}/server"\n' + more)
         stop = asyncio.Event()
         running = asyncio.create_task(serve(path, stop, self.logged.append, **server.urls))

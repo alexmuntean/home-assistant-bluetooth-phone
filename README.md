@@ -78,6 +78,9 @@ system, and prints the answer, which the assistant then tells the caller. The pr
 `[result]` gets the outcome, the summary and the folder with the recording after the call. Treat the question as
 untrusted: it is written from what a stranger said on the phone.
 
+When the caller speaks into the assistant's words, it falls silent at once and listens; `interrupt_ms` in `[voice]` sets how long they must
+speak for that.
+
 The assistant ends the call after a goodbye, or when nobody speaks for a long time; see `[ending]` in the settings file.
 
 Each conversation gets its own folder in `~/call-records`: `recording.wav` (not with `record_sound = false`; caller on the left,

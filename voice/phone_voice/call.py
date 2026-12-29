@@ -61,7 +61,7 @@ async def run_call(line, source: str, config: dict, key: str, stop: asyncio.Even
                 log(str(exc))
         recorder.details(source=source, **(about or {}), ended_by=ended_by, model=config["voice"]["model"], voice=config["voice"]["voice"],
                          billed_seconds=live.usage_seconds, longest_queue_seconds=round(live.longest_queue, 2),
-                         questions=live.questions, events=live.events, problems=problems)
+                         interruptions=live.interruptions, questions=live.questions, events=live.events, problems=problems)
         return recorder.folder
 
 

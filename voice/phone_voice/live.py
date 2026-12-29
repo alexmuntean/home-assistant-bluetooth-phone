@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import collections
 import json
 import re
 import time
@@ -29,6 +30,15 @@ LAST_WORD_SECONDS = 6
 # The model streams silence too. Behind this much queued speech it would only add delay.
 BACKLOG = audio.RATE * 2
 QUEUE_LIMIT = audio.RATE * 2 * 60
+# GPT-Live decides itself when to stop talking and often does not. Somebody who speaks into her words for interrupt_ms, louder than
+# LOUD, is interrupting: a short "yes" or a click is not. She falls silent on the line at once and is told to stop.
+LOUD, WINDOW = 300, 25
+# Her old sentence is over when the model sends this much silence; if it never does, she is heard again after MUTE_SECONDS.
+HUSH = audio.RATE * 2 * 2 // 5
+MUTE_SECONDS = 4
+TURNS = ("Take turns as people do on the phone. Say at most two short sentences and ask one question, then stop and listen; only the summary at the end may be longer. "
+         "When the other person interrupts you, stop at once, even in the middle of a sentence, and listen until they finish. Then answer what they said last, "
+         "and do not go back to your old sentence unless they ask. A cough, noise, or a short yes while you speak is not an interruption.")
 
 
 class LiveError(Exception):
@@ -37,7 +47,7 @@ class LiveError(Exception):
 
 def session_config(config: dict, task: str = "", can_ask: bool = False, language: str = "") -> dict:
     voice, goodbye = config["voice"], config["ending"]["goodbye"]
-    instructions = config["persona"]["instructions"].strip()
+    instructions = f"{config['persona']['instructions'].strip()}\n{TURNS}"
     if goodbye:
         words = f'"{goodbye[0]}"'
         if len(goodbye) > 1:
@@ -75,7 +85,10 @@ class Live:
         self.waiting = 0
         self.announcement = bytearray(PICK_UP_SILENCE + announcement if announcement else b"")
         self.announced = asyncio.Event()
-        self.language, self.heard = language, False
+        self.language = language
+        self.recent = collections.deque(maxlen=WINDOW)
+        self.loud_at = self.muted_at = 0.0
+        self.hushed = self.interruptions = 0
         # A question in the announcement: nothing may be said before its end, and then the other person is next.
         self.wait_for_answer = bool(announcement) and config["persona"]["wait_for_answer"]
         self.lead = 0 if self.wait_for_answer else GREETING_LEAD
@@ -157,9 +170,9 @@ class Live:
             await self.send("session.instructions.append", delegation_id=None,
                             content="The call has just been answered and a recording of your voice has said hello and asked whether they can hear you. Stay silent "
                                     f"until they answer. Then say this, {then}: {greeting}\nDo not say hello again and do not ask again whether they can hear you.")
-            await asyncio.sleep(REPLY_SECONDS)
-            if self.heard and not self.spoke:
-                await asyncio.sleep(GREETING_SECONDS)
+            start = time.monotonic()
+            while not self.spoke and time.monotonic() - max(start, self.loud_at) < (GREETING_SECONDS if self.loud_at > start else REPLY_SECONDS):
+                await asyncio.sleep(0.05)
             if not self.spoke:
                 await self.send("session.commentary.append", delegation_id=None, content=greeting)
             return
@@ -237,7 +250,7 @@ class Live:
             return
         now = time.monotonic()
         if caller:
-            self.caller_at, self.asked, self.heard = now, False, True
+            self.caller_at, self.asked = now, False
             if event["start_ms"] >= self.said_until_ms:
                 self.after_goodbye_at = now
         else:
@@ -271,6 +284,11 @@ class Live:
 
     def enqueue(self, pcm: bytes) -> None:
         loud = audio.audible(pcm)
+        if self.muted_at:
+            self.hushed = 0 if loud else self.hushed + len(pcm)
+            if self.hushed < HUSH and time.monotonic() - max(self.muted_at, self.loud_at) < MUTE_SECONDS:
+                return
+            self.muted_at = 0.0
         self.spoke = self.spoke or loud
         if self.announcement and not self.queue and not loud:
             return
@@ -296,11 +314,30 @@ class Live:
             if len(self.announcement) <= self.lead:
                 self.announced.set()
             return frame.ljust(audio.FRAME, b"\0")
+        await self.yield_to(caller)
         frame = bytes(self.queue[:audio.FRAME])
         del self.queue[:audio.FRAME]
         if audio.audible(frame):
             self.assistant_at = time.monotonic()
         return frame.ljust(audio.FRAME, b"\0")
+
+    async def yield_to(self, caller: bytes) -> None:
+        """Stops her voice when the other person speaks into it."""
+        loud, now = audio.level(caller) > LOUD, time.monotonic()
+        self.recent.append(loud)
+        if loud:
+            self.loud_at = now
+        needed = self.config["voice"]["interrupt_ms"]
+        if not needed or self.muted_at or not audio.audible(bytes(self.queue[:audio.FRAME * 10])):
+            return
+        if sum(self.recent) * 1000 * audio.FRAME_SAMPLES // audio.RATE < needed:
+            return
+        self.queue.clear()
+        self.recent.clear()
+        self.muted_at, self.hushed = now, 0
+        self.interruptions += 1
+        await self.send("session.instructions.append", delegation_id=None,
+                        content="The other person is interrupting you. Stop speaking now and say nothing until they finish. Then answer what they said.")
 
     async def __aexit__(self, *_):
         if not self.ready:

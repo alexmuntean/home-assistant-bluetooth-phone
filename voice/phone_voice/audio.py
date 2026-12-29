@@ -1,6 +1,7 @@
 """Call audio is 8 kHz s16le mono in 20 ms frames, as on the Bluetooth link. GPT-Live gets it as G.711 mu-law."""
 
 import array
+import math
 import sys
 
 RATE = 8000
@@ -50,6 +51,11 @@ def encode(pcm: bytes) -> bytes:
 
 def audible(pcm: bytes) -> bool:
     return any(abs(value) > AUDIBLE for value in samples(pcm))
+
+
+def level(pcm: bytes) -> float:
+    values = samples(pcm)
+    return math.sqrt(sum(value * value for value in values) / max(1, len(values)))
 
 
 def stereo(left: bytes, right: bytes) -> bytes:

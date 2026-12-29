@@ -17,6 +17,7 @@ silence_seconds = 30        # then she asks whether the caller is still there, a
 model = "gpt-live-1.2"      # or gpt-live-1.1
 voice = "marin"
 speech_eagerness = ""       # low, medium or high; gpt-live-1.2 only
+interrupt_ms = 300          # she stops as soon as the caller has spoken this long into her words; 0: only the model decides
 
 [persona]
 instructions = """
